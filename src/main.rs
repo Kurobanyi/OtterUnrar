@@ -19,6 +19,7 @@ mod unpack20;
 mod unpack30;
 mod unpack50;
 mod vint;
+mod volumes;
 
 use std::env;
 use std::fs::{self, File};
@@ -30,13 +31,14 @@ use aes::{Aes128, Aes256};
 use blake2s::Blake2sp;
 use crc32::crc32_update;
 use headers5::{RAR4_SIGNATURE, RAR5_SIGNATURE};
-use headers_old::{parse_rar_old_file, OldFileEntry};
+use headers_old::OldFileEntry;
 use sha256::{hmac_sha256, pbkdf2_rar5};
-use stream::{parse_rar5_file, StreamEntry};
+use stream::StreamEntry;
 use unpack15::Unpacker15;
 use unpack20::Unpacker20;
 use unpack30::Unpacker30;
 use unpack50::Unpacker50;
+use volumes::Entry;
 
 const STREAM_BUF_SIZE: usize = 4 * 1024 * 1024;
 
@@ -53,29 +55,6 @@ fn safe_join(base: &Path, entry_name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-fn stream_copy_range(
-    file: &mut File,
-    offset: u64,
-    mut remaining: u64,
-    buf: &mut [u8],
-    out_cb: &mut impl FnMut(&[u8]),
-) -> io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        let n = file.read(&mut buf[..to_read])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "archivo truncado durante lectura streaming",
-            ));
-        }
-        out_cb(&buf[..n]);
-        remaining -= n as u64;
-    }
-    Ok(())
-}
-
 fn convert_crc_to_mac(crc: u32, hash_key: &[u8; 32]) -> u32 {
     let digest = hmac_sha256(hash_key, &crc.to_le_bytes());
     let mut out = 0u32;
@@ -86,17 +65,12 @@ fn convert_crc_to_mac(crc: u32, hash_key: &[u8; 32]) -> u32 {
 }
 
 fn process_rar5_entry(
-    file: &mut File,
-    entry: &StreamEntry,
+    entry: &Entry<StreamEntry>,
     password: Option<&str>,
     unpacker: &mut Option<Unpacker50>,
     stream_buf: &mut [u8],
     mut out_cb: impl FnMut(&[u8]),
 ) -> Result<(u64, u32, Option<[u8; 32]>), String> {
-    if entry.split_before || entry.split_after {
-        return Err("archivos divididos en múltiples volúmenes aún no soportados".to_string());
-    }
-
     let mut crc = 0xFFFF_FFFFu32;
     let mut blake = entry.blake2sp.map(|_| Blake2sp::new());
     let mut written = 0u64;
@@ -133,10 +107,10 @@ fn process_rar5_entry(
         if crypt.use_hash_mac {
             hash_key_for_mac = Some(hash_key);
         }
-        let mut data = vec![0u8; entry.packed_size as usize];
-        file.seek(SeekFrom::Start(entry.data_offset))
-            .map_err(|e| e.to_string())?;
-        file.read_exact(&mut data).map_err(|e| e.to_string())?;
+        let mut data = entry.read_packed()?;
+        if data.len() % 16 != 0 {
+            return Err("Tamaño cifrado RAR5 inválido".to_string());
+        }
         Aes256::new(&key).decrypt_cbc(&crypt.iv, &mut data);
         if entry.method == 0 {
             let n = (entry.unpacked_size as usize).min(data.len());
@@ -156,13 +130,10 @@ fn process_rar5_entry(
             .map_err(|e| e.to_string())?;
         }
     } else if entry.method == 0 {
-        stream_copy_range(file, entry.data_offset, entry.packed_size, stream_buf, &mut sink)
+        entry.copy_packed(stream_buf, &mut sink)
             .map_err(|e| e.to_string())?;
     } else {
-        let mut packed = vec![0u8; entry.packed_size as usize];
-        file.seek(SeekFrom::Start(entry.data_offset))
-            .map_err(|e| e.to_string())?;
-        file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+        let packed = entry.read_packed()?;
         if unpacker.is_none() {
             *unpacker = Some(Unpacker50::new(entry.dict_size));
         }
@@ -189,8 +160,7 @@ fn process_rar5_entry(
 }
 
 fn process_old_entry(
-    file: &mut File,
-    entry: &OldFileEntry,
+    entry: &Entry<OldFileEntry>,
     password: Option<&str>,
     unpacker15: &mut Option<Unpacker15>,
     unpacker20: &mut Option<Unpacker20>,
@@ -198,10 +168,6 @@ fn process_old_entry(
     stream_buf: &mut [u8],
     mut out_cb: impl FnMut(&[u8]),
 ) -> Result<(u64, u32), String> {
-    if entry.split_before || entry.split_after {
-        return Err("archivos RAR3/4 divididos aún no soportados".to_string());
-    }
-
     let mut crc = 0xFFFF_FFFFu32;
     let mut written = 0u64;
     let mut sink = |chunk: &[u8]| {
@@ -218,9 +184,7 @@ fn process_old_entry(
         let Some(pwd) = password else {
             return Err("archivo cifrado: pase -p<contraseña>".to_string());
         };
-        let mut data = vec![0u8; entry.packed_size as usize];
-        file.seek(SeekFrom::Start(entry.data_offset)).map_err(|e| e.to_string())?;
-        file.read_exact(&mut data).map_err(|e| e.to_string())?;
+        let mut data = entry.read_packed()?;
         match entry.unp_ver {
             13 => crypt_old::rar13_decrypt(&mut data, pwd),
             15 => crypt_old::rar15_decrypt(&mut data, pwd),
@@ -245,19 +209,13 @@ fn process_old_entry(
             let n = (entry.unpacked_size as usize).min(data.len());
             sink(&data[..n]);
         } else {
-            stream_copy_range(file, entry.data_offset, entry.packed_size, stream_buf, &mut sink)
+            entry.copy_packed(stream_buf, &mut sink)
                 .map_err(|e| e.to_string())?;
         }
     } else if entry.unp_ver == 29 {
-        let packed = match &plain {
-            Some(data) => data.clone(),
-            None => {
-                let mut packed = vec![0u8; entry.packed_size as usize];
-                file.seek(SeekFrom::Start(entry.data_offset))
-                    .map_err(|e| e.to_string())?;
-                file.read_exact(&mut packed).map_err(|e| e.to_string())?;
-                packed
-            }
+        let packed = match plain {
+            Some(data) => data,
+            None => entry.read_packed()?,
         };
         if unpacker30.is_none() {
             *unpacker30 = Some(Unpacker30::new(entry.win_size));
@@ -266,15 +224,9 @@ fn process_old_entry(
         u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
             .map_err(|e| e.to_string())?;
     } else if entry.unp_ver == 20 || entry.unp_ver == 26 {
-        let packed = match &plain {
-            Some(data) => data.clone(),
-            None => {
-                let mut packed = vec![0u8; entry.packed_size as usize];
-                file.seek(SeekFrom::Start(entry.data_offset))
-                    .map_err(|e| e.to_string())?;
-                file.read_exact(&mut packed).map_err(|e| e.to_string())?;
-                packed
-            }
+        let packed = match plain {
+            Some(data) => data,
+            None => entry.read_packed()?,
         };
         if unpacker20.is_none() {
             *unpacker20 = Some(Unpacker20::new(entry.win_size));
@@ -283,15 +235,9 @@ fn process_old_entry(
         u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
             .map_err(|e| e.to_string())?;
     } else if entry.unp_ver == 15 {
-        let packed = match &plain {
-            Some(data) => data.clone(),
-            None => {
-                let mut packed = vec![0u8; entry.packed_size as usize];
-                file.seek(SeekFrom::Start(entry.data_offset))
-                    .map_err(|e| e.to_string())?;
-                file.read_exact(&mut packed).map_err(|e| e.to_string())?;
-                packed
-            }
+        let packed = match plain {
+            Some(data) => data,
+            None => entry.read_packed()?,
         };
         if unpacker15.is_none() {
             *unpacker15 = Some(Unpacker15::new(entry.win_size));
@@ -425,7 +371,7 @@ fn main() {
     let mut stream_buf = vec![0u8; STREAM_BUF_SIZE];
 
     if fmt == 4 {
-        let archive = match parse_rar_old_file(&mut file, pwd_ref) {
+        let archive = match volumes::read_old(Path::new(archive_path), file, pwd_ref) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("Error analizando '{archive_path}': {e}");
@@ -438,7 +384,7 @@ fn main() {
                     "{:<10} {:<10} {:<9} {:<10} Nombre",
                     "Tamaño", "Comprim.", "Método", "CRC32"
                 );
-                for e in &archive.entries {
+                for e in &archive {
                     let kind = if e.is_dir { "DIR" } else { "FILE" };
                     let method = format!("m{}/v{}/{}", e.method, e.unp_ver, kind);
                     println!(
@@ -452,12 +398,11 @@ fn main() {
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
                 let mut failed = 0usize;
-                for e in &archive.entries {
+                for e in &archive {
                     if e.is_dir {
                         continue;
                     }
                     match process_old_entry(
-                        &mut file,
                         e,
                         pwd_ref,
                         &mut unpacker15,
@@ -492,7 +437,7 @@ fn main() {
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
                 let mut failed = 0usize;
-                for e in &archive.entries {
+                for e in &archive {
                     let target = if cmd == "x" {
                         safe_join(&dest, &e.name)
                     } else {
@@ -522,7 +467,6 @@ fn main() {
                     };
                     let mut werr = None;
                     let res = process_old_entry(
-                        &mut file,
                         e,
                         pwd_ref,
                         &mut unpacker15,
@@ -562,12 +506,11 @@ fn main() {
                 let mut unpacker15 = None;
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
-                for e in &archive.entries {
+                for e in &archive {
                     if e.is_dir {
                         continue;
                     }
                     let _ = process_old_entry(
-                        &mut file,
                         e,
                         pwd_ref,
                         &mut unpacker15,
@@ -589,7 +532,7 @@ fn main() {
         return;
     }
 
-    let archive = match parse_rar5_file(&mut file, pwd_ref) {
+    let archive = match volumes::read_rar5(Path::new(archive_path), file, pwd_ref) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error analizando '{archive_path}': {e}");
@@ -603,7 +546,7 @@ fn main() {
                 "{:<10} {:<10} {:<8} {:<10} Nombre",
                 "Tamaño", "Comprim.", "Método", "CRC32"
             );
-            for e in &archive.entries {
+            for e in &archive {
                 let crc_s = e
                     .crc32
                     .map(|c| format!("{c:08X}"))
@@ -619,12 +562,11 @@ fn main() {
         "t" => {
             let mut unpacker = None;
             let mut failed = 0usize;
-            for e in &archive.entries {
+            for e in &archive {
                 if e.is_dir {
                     continue;
                 }
                 match process_rar5_entry(
-                    &mut file,
                     e,
                     pwd_ref,
                     &mut unpacker,
@@ -666,7 +608,7 @@ fn main() {
             }
             let mut unpacker = None;
             let mut failed = 0usize;
-            for e in &archive.entries {
+            for e in &archive {
                 let target = if cmd == "x" {
                     safe_join(&dest, &e.name)
                 } else {
@@ -697,7 +639,6 @@ fn main() {
                 };
                 let mut write_err = None;
                 let res = process_rar5_entry(
-                    &mut file,
                     e,
                     pwd_ref,
                     &mut unpacker,
@@ -742,12 +683,11 @@ fn main() {
             let stdout = io::stdout();
             let mut handle = io::BufWriter::new(stdout.lock());
             let mut unpacker = None;
-            for e in &archive.entries {
+            for e in &archive {
                 if e.is_dir {
                     continue;
                 }
                 let _ = process_rar5_entry(
-                    &mut file,
                     e,
                     pwd_ref,
                     &mut unpacker,

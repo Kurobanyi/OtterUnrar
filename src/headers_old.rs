@@ -56,6 +56,9 @@ pub struct OldFileEntry {
 #[derive(Debug)]
 pub struct OldArchive {
     pub entries: Vec<OldFileEntry>,
+    pub is_volume: bool,
+    pub new_numbering: bool,
+    pub next_volume: Option<bool>,
     #[allow(dead_code)]
     pub is_solid: bool,
     #[allow(dead_code)]
@@ -89,6 +92,9 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
     let mut entries = Vec::new();
     let mut is_solid = false;
     let mut has_encrypted_headers = false;
+    let mut is_volume = false;
+    let mut new_numbering = false;
+    let mut next_volume = None;
 
     while pos + 7 <= file_len {
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
@@ -169,6 +175,8 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
 
         match head_type {
             HEAD3_MAIN => {
+                is_volume = (head_flags & 0x0001) != 0;
+                new_numbering = (head_flags & 0x0010) != 0;
                 is_solid = (head_flags & MHD_SOLID) != 0;
                 has_encrypted_headers = (head_flags & MHD_PASSWORD) != 0;
             }
@@ -240,11 +248,15 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
                     });
                 }
             }
-            HEAD3_ENDARC => break,
+            HEAD3_ENDARC => {
+                next_volume = Some((head_flags & 0x0001) != 0);
+                break;
+            }
             _ => {}
         }
 
-        let next_pos = head_end.saturating_add(data_size);
+        let next_pos = head_end.checked_add(data_size).filter(|end| *end <= file_len)
+            .ok_or_else(|| format!("Datos RAR3/4 truncados en offset {head_end:#x}"))?;
         if next_pos <= pos {
             break;
         }
@@ -253,6 +265,9 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
 
     Ok(OldArchive {
         entries,
+        is_volume,
+        new_numbering,
+        next_volume,
         is_solid,
         has_encrypted_headers,
     })

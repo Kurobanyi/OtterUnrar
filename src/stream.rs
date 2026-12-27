@@ -53,6 +53,9 @@ pub struct StreamEntry {
 #[derive(Debug)]
 pub struct StreamArchive5 {
     pub entries: Vec<StreamEntry>,
+    pub volume_number: Option<u64>,
+    pub next_volume: bool,
+    pub has_encrypted_headers: bool,
     #[allow(dead_code)]
     pub is_solid: bool,
 }
@@ -84,6 +87,8 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
     let mut pos = 8u64;
     let mut entries = Vec::new();
     let mut is_solid = false;
+    let mut volume_number = None;
+    let mut next_volume = false;
     let mut header_key: Option<[u8; 32]> = None;
 
     while pos + 7 <= file_len {
@@ -206,6 +211,14 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
             HEAD5_MAIN => {
                 let arc_flags = read_vint(&header_buf, &mut hpos)
                     .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                if (arc_flags & 0x0001) != 0 {
+                    volume_number = Some(if (arc_flags & 0x0002) != 0 {
+                        read_vint(&header_buf, &mut hpos)
+                            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?
+                    } else {
+                        0
+                    });
+                }
                 if (arc_flags & 0x0004) != 0 {
                     is_solid = true;
                 }
@@ -378,14 +391,25 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                 });
             }
             HEAD5_SERVICE => {}
-            HEAD5_ENDARC => break,
+            HEAD5_ENDARC => {
+                let flags = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                next_volume = (flags & 1) != 0;
+                break;
+            }
             _ => {}
         }
 
         pos = data_end;
     }
 
-    Ok(StreamArchive5 { entries, is_solid })
+    Ok(StreamArchive5 {
+        entries,
+        is_solid,
+        volume_number,
+        next_volume,
+        has_encrypted_headers: header_key.is_some(),
+    })
 }
 
 #[cfg(test)]
@@ -496,4 +520,3 @@ mod tests {
         assert_eq!(arch.entries[0].method, 0);
     }
 }
-

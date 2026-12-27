@@ -8,7 +8,9 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
+use crate::aes::Aes128;
 use crate::crc32::crc32;
+use crate::crypt_old::rar3_derive_key_iv;
 use crate::headers5::RAR4_SIGNATURE;
 
 pub const HEAD3_MAIN: u8 = 0x73;
@@ -74,7 +76,7 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Parsea las cabeceras de un archivo RAR 1.5 - 4.x en modo streaming.
-pub fn parse_rar_old_file(file: &mut File) -> Result<OldArchive, String> {
+pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<OldArchive, String> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
 
@@ -90,28 +92,65 @@ pub fn parse_rar_old_file(file: &mut File) -> Result<OldArchive, String> {
 
     while pos + 7 <= file_len {
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let mut short_hdr = [0u8; 7];
-        if read_exact_or_eof(file, &mut short_hdr).map_err(|e| e.to_string())? < 7 {
-            break;
-        }
+        let encrypted = has_encrypted_headers && pos > 7;
+        let (hdr, head_end) = if encrypted {
+            let Some(pwd) = password else {
+                return Err("Cabeceras cifradas RAR3/4 (-hp): pase -p<contraseña>".to_string());
+            };
+            let mut salt = [0u8; 8];
+            if read_exact_or_eof(file, &mut salt).map_err(|e| e.to_string())? < salt.len() {
+                return Err(format!("Salt de cabecera RAR3/4 truncado en offset {pos:#x}"));
+            }
+            let mut first_block = [0u8; 16];
+            if read_exact_or_eof(file, &mut first_block).map_err(|e| e.to_string())? < first_block.len() {
+                return Err(format!("Cabecera cifrada RAR3/4 truncada en offset {pos:#x}"));
+            }
+            let (key, iv) = rar3_derive_key_iv(pwd, &salt);
+            let aes = Aes128::new(&key);
+            let mut first_plain = first_block;
+            aes.decrypt_cbc(&iv, &mut first_plain);
+            let head_size = u16::from_le_bytes([first_plain[5], first_plain[6]]) as usize;
+            if head_size < 7 {
+                return Err(format!("Cabecera cifrada RAR3/4 inválida en offset {pos:#x} (password incorrecta o size={head_size})"));
+            }
+            let encrypted_size = head_size.checked_add(15).ok_or_else(|| "Cabecera RAR3/4 demasiado grande".to_string())? & !15;
+            let physical_end = pos.checked_add(8 + encrypted_size as u64)
+                .ok_or_else(|| format!("Cabecera RAR3/4 inválida en offset {pos:#x}"))?;
+            if physical_end > file_len {
+                return Err(format!("Cabecera cifrada RAR3/4 truncada en offset {pos:#x}"));
+            }
+            let mut encrypted_bytes = vec![0u8; encrypted_size];
+            encrypted_bytes[..16].copy_from_slice(&first_block);
+            if encrypted_size > 16 {
+                file.read_exact(&mut encrypted_bytes[16..]).map_err(|e| e.to_string())?;
+            }
+            aes.decrypt_cbc(&iv, &mut encrypted_bytes);
+            (encrypted_bytes[..head_size].to_vec(), physical_end)
+        } else {
+            let mut short_hdr = [0u8; 7];
+            if read_exact_or_eof(file, &mut short_hdr).map_err(|e| e.to_string())? < 7 {
+                break;
+            }
+            let head_size = u16::from_le_bytes([short_hdr[5], short_hdr[6]]) as usize;
+            if head_size < 7 {
+                return Err(format!("Cabecera RAR3/4 inválida en offset {pos:#x} (size={head_size})"));
+            }
+            let physical_end = pos.checked_add(head_size as u64)
+                .ok_or_else(|| format!("Cabecera RAR3/4 inválida en offset {pos:#x}"))?;
+            if physical_end > file_len {
+                return Err(format!("Cabecera RAR3/4 truncada en offset {pos:#x}"));
+            }
+            let mut hdr = vec![0u8; head_size];
+            hdr[..7].copy_from_slice(&short_hdr);
+            if head_size > 7 {
+                file.read_exact(&mut hdr[7..]).map_err(|e| e.to_string())?;
+            }
+            (hdr, physical_end)
+        };
+        let short_hdr = &hdr[..7];
         let head_crc = u16::from_le_bytes([short_hdr[0], short_hdr[1]]);
         let head_type = short_hdr[2];
         let head_flags = u16::from_le_bytes([short_hdr[3], short_hdr[4]]);
-        let head_size = u16::from_le_bytes([short_hdr[5], short_hdr[6]]) as usize;
-        if head_size < 7 {
-            return Err(format!("Cabecera RAR3/4 inválida en offset {pos:#x} (size={head_size})"));
-        }
-        let head_end = pos + head_size as u64;
-        if head_end > file_len {
-            return Err(format!("Cabecera RAR3/4 truncada en offset {pos:#x}"));
-        }
-
-        let mut hdr = vec![0u8; head_size];
-        hdr[..7].copy_from_slice(&short_hdr);
-        if head_size > 7 {
-            file.read_exact(&mut hdr[7..]).map_err(|e| e.to_string())?;
-        }
-
         // En RAR 1.5-4.x el CRC de cabecera son los 16 bits bajos de CRC32(&hdr[2..]).
         let calc_crc = (crc32(&hdr[2..]) & 0xFFFF) as u16;
         if calc_crc != head_crc && head_type != HEAD3_ENDARC {
@@ -132,9 +171,6 @@ pub fn parse_rar_old_file(file: &mut File) -> Result<OldArchive, String> {
             HEAD3_MAIN => {
                 is_solid = (head_flags & MHD_SOLID) != 0;
                 has_encrypted_headers = (head_flags & MHD_PASSWORD) != 0;
-                if has_encrypted_headers {
-                    return Err("Cabeceras cifradas RAR3/4 (-hp) aún no soportadas".to_string());
-                }
             }
             HEAD3_FILE | HEAD3_SERVICE => {
                 if hdr.len() < 32 {

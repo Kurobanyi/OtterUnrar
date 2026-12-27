@@ -12,13 +12,12 @@ Port progresivo en **Rust puro** (0 dependencias externas, 0 bloques `unsafe`) d
 - **RAR 1.5–4.x (`src/headers_old.rs`, `src/unpack15.rs`, `src/unpack20.rs`, `src/unpack30.rs`, `src/ppmd.rs`):** parser en streaming con CRC16 y `LHD_LARGE`, descompresor **RAR 1.5 (`v15`)**, descompresor **RAR 2.x (`v20`/`v26`)** con predictor de audio multicanal, descompresor LZ **RAR 3.0 (`v29`)** y **PPMd completo en Rust seguro** (`coder`, `suballoc`, `model` con heap `Vec<u8>` y `UNIT_SIZE = 12`).
 - **Hashing (`src/crc32.rs`, `src/blake2s.rs`):** `CRC-32` Slicing-by-16 y `BLAKE2s`/`BLAKE2sp` (serial y paralelo en 4 hilos con `std::thread::scope`).
 - **Criptografía RAR 5.0 (`src/sha256.rs`, `src/aes.rs`, `src/stream.rs`):** `SHA-256`, `HMAC-SHA-256`, `PBKDF2`, `AES-256-CBC` (FIPS 197/180-4) y soporte CLI `-p<contraseña>` tanto para entradas como para cabeceras `-hp` (`psw_check` + `ConvertHashToMAC`).
-- **Criptografía RAR 3.x/4.x (`src/sha1.rs`, `src/crypt_old.rs`, `src/aes.rs`):** `SHA-1`, derivación de clave `AES-128` (2^18 rondas de `CryptData::SetKey33`, salt de 8 bytes leído de la cabecera `LHD_SALT`) y `AES-128-CBC`, con soporte CLI `-p<contraseña>` para entradas RAR 3.x/4.x (`v29`+) cifradas. *Cabeceras cifradas RAR3/4 (`-hp`) aún no soportadas.*
+- **Criptografía RAR 1.5–4.x (`src/sha1.rs`, `src/crypt_old.rs`, `src/aes.rs`):** cifrados `CRYPT_RAR15` y `CRYPT_RAR20`, `SHA-1` y AES-128-CBC (2^18 rondas, salt de 8 bytes) para archivos cifrados; soporte CLI `-p<contraseña>` para datos y cabeceras RAR3/4 (`-hp`).
 - **CLI (`src/main.rs`):** `l`, `t`, `x`, `e`, `p` y `bench`, con protección contra *path traversal* (`safe_join`).
 
 ## Pendiente
 
 - Cabeceras cifradas RAR3/4 (`-hp`).
-- Cifrado de RAR 1.5 y 2.x.
 - Volúmenes múltiples (RAR3/4 y RAR5).
 - Filtros RarVM personalizados de RAR 3.0 (`unpack30.rs`).
 

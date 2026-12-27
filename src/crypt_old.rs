@@ -11,6 +11,7 @@
 // (licencia Apache-2.0, https://docs.rs/crate/rars-crypto), incluidos sus
 // vectores de prueba.
 
+use crate::crc32::CRC_TABLES;
 use crate::sha1::Sha1;
 
 const HASH_ROUNDS: u32 = 0x40000;
@@ -100,6 +101,123 @@ fn rewrite_block(data: &mut [u8]) {
     for (i, word) in w[64..80].iter().enumerate() {
         data[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
+}
+
+const RAR20_INIT_SUBST: [u8; 256] = [
+  215,19,149,35,73,197,192,205,249,28,16,119,48,221,2,42,
+  232,1,177,233,14,88,219,25,223,195,244,90,87,239,153,137,
+  255,199,147,70,92,66,246,13,216,40,62,29,217,230,86,6,
+  71,24,171,196,101,113,218,123,93,91,163,178,202,67,44,235,
+  107,250,75,234,49,167,125,211,83,114,157,144,32,193,143,36,
+  158,124,247,187,89,214,141,47,121,228,61,130,213,194,174,251,
+  97,110,54,229,115,57,152,94,105,243,212,55,209,245,63,11,
+  164,200,31,156,81,176,227,21,76,99,139,188,127,17,248,51,
+  207,120,189,210,8,226,41,72,183,203,135,165,166,60,98,7,
+  122,38,155,170,69,172,252,238,39,134,59,128,236,27,240,80,
+  131,3,85,206,145,79,154,142,159,220,201,133,74,64,20,129,
+  224,185,138,103,173,182,43,34,254,82,198,151,231,180,58,10,
+  118,26,102,12,50,132,22,191,136,111,162,179,45,4,148,108,
+  161,56,78,126,242,222,15,175,146,23,33,241,181,190,77,225,
+  0,46,169,186,68,95,237,65,53,208,253,168,9,18,100,52,
+  116,184,160,96,109,37,30,106,140,104,150,5,204,117,112,84
+];
+
+fn rar20_subst_long(table: &[u8; 256], value: u32) -> u32 {
+    (table[(value & 0xff) as usize] as u32)
+        | ((table[((value >> 8) & 0xff) as usize] as u32) << 8)
+        | ((table[((value >> 16) & 0xff) as usize] as u32) << 16)
+        | ((table[(value >> 24) as usize] as u32) << 24)
+}
+fn rar20_update_keys(keys: &mut [u32; 4], block: &[u8; 16]) {
+    for i in (0..16).step_by(4) {
+        keys[0] ^= CRC_TABLES[0][block[i] as usize];
+        keys[1] ^= CRC_TABLES[0][block[i + 1] as usize];
+        keys[2] ^= CRC_TABLES[0][block[i + 2] as usize];
+        keys[3] ^= CRC_TABLES[0][block[i + 3] as usize];
+    }
+}
+fn rar20_crypt_block(block: &mut [u8; 16], keys: &mut [u32; 4], subst: &[u8; 256], decrypt: bool) {
+    let input = *block;
+    let mut a = u32::from_le_bytes(input[0..4].try_into().unwrap()) ^ keys[0];
+    let mut b = u32::from_le_bytes(input[4..8].try_into().unwrap()) ^ keys[1];
+    let mut c = u32::from_le_bytes(input[8..12].try_into().unwrap()) ^ keys[2];
+    let mut d = u32::from_le_bytes(input[12..16].try_into().unwrap()) ^ keys[3];
+    if decrypt {
+        for i in (0..32).rev() {
+            let t = c.wrapping_add(d.rotate_left(11)) ^ keys[i & 3];
+            let ta = a ^ rar20_subst_long(subst, t);
+            let t = (d ^ c.rotate_left(17)).wrapping_add(keys[i & 3]);
+            let tb = b ^ rar20_subst_long(subst, t);
+            a = c; b = d; c = ta; d = tb;
+        }
+    } else {
+        for i in 0..32 {
+            let t = c.wrapping_add(d.rotate_left(11)) ^ keys[i & 3];
+            let ta = a ^ rar20_subst_long(subst, t);
+            let t = (d ^ c.rotate_left(17)).wrapping_add(keys[i & 3]);
+            let tb = b ^ rar20_subst_long(subst, t);
+            a = c; b = d; c = ta; d = tb;
+        }
+    }
+    block[0..4].copy_from_slice(&(c ^ keys[0]).to_le_bytes());
+    block[4..8].copy_from_slice(&(d ^ keys[1]).to_le_bytes());
+    block[8..12].copy_from_slice(&(a ^ keys[2]).to_le_bytes());
+    block[12..16].copy_from_slice(&(b ^ keys[3]).to_le_bytes());
+    rar20_update_keys(keys, if decrypt { &input } else { block });
+}
+pub fn rar15_decrypt(data: &mut [u8], password: &str) {
+    let p = password.as_bytes();
+    let p = &p[..p.len().min(127)];
+    let pass_crc = crate::crc32::crc32_update(0xffff_ffff, p);
+    let mut keys = [pass_crc as u16, (pass_crc >> 16) as u16, 0, 0];
+    for &b in p {
+        let tab = CRC_TABLES[0][b as usize];
+        keys[2] ^= b as u16 ^ tab as u8 as u16;
+        keys[3] = keys[3].wrapping_add((b as u16).wrapping_add((tab >> 16) as u16));
+    }
+    for byte in data {
+        keys[0] = keys[0].wrapping_add(0x1234);
+        let tab = CRC_TABLES[0][((keys[0] & 0x01fe) >> 1) as usize];
+        keys[1] ^= tab as u8 as u16;
+        keys[2] = keys[2].wrapping_sub((tab >> 16) as u16);
+        keys[0] ^= keys[2];
+        keys[3] = keys[3].rotate_right(1) ^ keys[1];
+        keys[3] = keys[3].rotate_right(1);
+        keys[0] ^= keys[3];
+        *byte ^= (keys[0] >> 8) as u8;
+    }
+}
+pub fn rar20_decrypt(data: &mut [u8], password: &str) -> Result<(), String> {
+    if data.len() % 16 != 0 {
+        return Err("tamaño cifrado RAR2 no múltiplo de 16 bytes".to_string());
+    }
+    let p = password.as_bytes();
+    let p = &p[..p.len().min(127)];
+    let mut keys = [0xd3a3_b879, 0x3f6d_12f7, 0x7515_a235, 0xa4e7_f123];
+    let mut subst = RAR20_INIT_SUBST;
+    for j in 0..256usize {
+        for i in (0..p.len()).step_by(2) {
+            let n1 = CRC_TABLES[0][p[i].wrapping_sub(j as u8) as usize] as u8;
+            let n2 = CRC_TABLES[0][p.get(i + 1).copied().unwrap_or(0).wrapping_add(j as u8) as usize] as u8;
+            let mut n = n1;
+            let mut k = 1usize;
+            while n != n2 {
+                let idx = n as usize;
+                subst.swap(idx, (idx + i + k) & 0xff);
+                n = n.wrapping_add(1);
+                k += 1;
+            }
+        }
+    }
+    let mut key_data = vec![0u8; p.len().saturating_add(15) & !15];
+    key_data[..p.len()].copy_from_slice(p);
+    for chunk in key_data.chunks_exact_mut(16) {
+        rar20_crypt_block(chunk.try_into().unwrap(), &mut keys, &subst, false);
+    }
+    for chunk in data.chunks_exact_mut(16) {
+        rar20_crypt_block(chunk.try_into().unwrap(), &mut keys, &subst, true);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

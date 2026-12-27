@@ -215,33 +215,29 @@ fn process_old_entry(
     // contraseña + salt de 8 bytes) y recién entonces entregarlo, igual
     // cifrado o no, al descompresor que corresponda según `unp_ver`.
     let plain: Option<Vec<u8>> = if entry.is_encrypted {
-        // RAR 1.5 y 2.x usan cifrados propios (CRYPT_RAR15 / CRYPT_RAR20),
-        // todavía no portados. AES-128 solo aplica desde RAR 3.0.
-        if entry.unp_ver < 29 {
-            return Err(format!(
-                "cifrado de RAR v{} aún no soportado (solo RAR 3.x/4.x)",
-                entry.unp_ver
-            ));
-        }
         let Some(pwd) = password else {
-            return Err("archivo RAR3/4 cifrado: pase -p<contraseña>".to_string());
+            return Err("archivo cifrado: pase -p<contraseña>".to_string());
         };
-        let Some(salt) = entry.salt else {
-            return Err("archivo RAR3/4 cifrado sin salt en cabecera".to_string());
-        };
-        if entry.packed_size % 16 != 0 {
-            return Err("tamaño comprimido cifrado no es múltiplo de 16 bytes".to_string());
-        }
-        let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
         let mut data = vec![0u8; entry.packed_size as usize];
-        file.seek(SeekFrom::Start(entry.data_offset))
-            .map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(entry.data_offset)).map_err(|e| e.to_string())?;
         file.read_exact(&mut data).map_err(|e| e.to_string())?;
-        Aes128::new(&key).decrypt_cbc(&iv, &mut data);
+        match entry.unp_ver {
+            15 => crypt_old::rar15_decrypt(&mut data, pwd),
+            20 | 26 => crypt_old::rar20_decrypt(&mut data, pwd)?,
+            29..=u8::MAX => {
+                let Some(salt) = entry.salt else {
+                    return Err("archivo RAR3/4 cifrado sin salt en cabecera".to_string());
+                };
+                if entry.packed_size % 16 != 0 {
+                    return Err("tamaño comprimido cifrado no es múltiplo de 16 bytes".to_string());
+                }
+                let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
+                Aes128::new(&key).decrypt_cbc(&iv, &mut data);
+            }
+            version => return Err(format!("cifrado RAR v{version} aún no soportado")),
+        }
         Some(data)
-    } else {
-        None
-    };
+    } else { None };
 
     if entry.method == 0 {
         if let Some(data) = &plain {
@@ -428,7 +424,7 @@ fn main() {
     let mut stream_buf = vec![0u8; STREAM_BUF_SIZE];
 
     if fmt == 4 {
-        let archive = match parse_rar_old_file(&mut file) {
+        let archive = match parse_rar_old_file(&mut file, pwd_ref) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("Error analizando '{archive_path}': {e}");

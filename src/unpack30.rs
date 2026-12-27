@@ -268,12 +268,12 @@ fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_
                 let mut prev_byte = 0i32;
                 let mut prev_delta = 0i32;
                 let mut dif = [0u64; 7];
-                let (mut d1, mut d2, mut d3) = (0i32, 0i32, 0i32);
+                let (mut d1, mut d2) = (0i32, 0i32);
                 let (mut k1, mut k2, mut k3) = (0i32, 0i32, 0i32);
                 let mut byte_count = 0usize;
                 let mut i = channel;
                 while i < data_size {
-                    d3 = d2;
+                    let d3 = d2;
                     d2 = prev_delta - d1;
                     d1 = prev_delta;
                     let predicted = (8 * prev_byte + k1 * d1 + k2 * d2 + k3 * d3) >> 3;

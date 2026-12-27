@@ -36,7 +36,8 @@ const fn build_inv_sbox() -> [u8; 256] {
 }
 
 const INV_SBOX: [u8; 256] = build_inv_sbox();
-const RCON: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
+// AES-256 solo necesita Rcon[0..=6]; AES-128 necesita hasta Rcon[9] (0x1b, 0x36).
+const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
 #[inline]
 fn xtime(x: u8) -> u8 {
@@ -174,9 +175,136 @@ impl Aes256 {
     }
 }
 
+// Variante AES-128-CBC (Nk=4, Nr=10), usada por el esquema de cifrado
+// RAR 3.x/4.x (equivalente a `rijndael.cpp` con clave de 128 bits).
+#[allow(dead_code)]
+pub struct Aes128 {
+    round_keys: [[u8; 16]; 11],
+}
+
+#[allow(dead_code)]
+impl Aes128 {
+    pub fn new(key: &[u8; 16]) -> Self {
+        let mut w = [[0u8; 4]; 44];
+        for i in 0..4 {
+            w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+        }
+        for i in 4..44 {
+            let mut temp = w[i - 1];
+            if i % 4 == 0 {
+                temp = [
+                    SBOX[temp[1] as usize] ^ RCON[(i / 4) - 1],
+                    SBOX[temp[2] as usize],
+                    SBOX[temp[3] as usize],
+                    SBOX[temp[0] as usize],
+                ];
+            }
+            for j in 0..4 {
+                w[i][j] = w[i - 4][j] ^ temp[j];
+            }
+        }
+        let mut round_keys = [[0u8; 16]; 11];
+        for r in 0..11 {
+            for c in 0..4 {
+                round_keys[r][c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
+            }
+        }
+        Self { round_keys }
+    }
+
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        for i in 0..16 {
+            block[i] ^= self.round_keys[10][i];
+        }
+        for r in (1..10).rev() {
+            let t = *block;
+            block[1] = t[13];
+            block[5] = t[1];
+            block[9] = t[5];
+            block[13] = t[9];
+            block[2] = t[10];
+            block[6] = t[14];
+            block[10] = t[2];
+            block[14] = t[6];
+            block[3] = t[7];
+            block[7] = t[11];
+            block[11] = t[15];
+            block[15] = t[3];
+            for b in block.iter_mut() {
+                *b = INV_SBOX[*b as usize];
+            }
+            for i in 0..16 {
+                block[i] ^= self.round_keys[r][i];
+            }
+            for c in 0..4 {
+                let i = c * 4;
+                let s0 = block[i];
+                let s1 = block[i + 1];
+                let s2 = block[i + 2];
+                let s3 = block[i + 3];
+                block[i] = gmul(s0, 0x0e) ^ gmul(s1, 0x0b) ^ gmul(s2, 0x0d) ^ gmul(s3, 0x09);
+                block[i + 1] = gmul(s0, 0x09) ^ gmul(s1, 0x0e) ^ gmul(s2, 0x0b) ^ gmul(s3, 0x0d);
+                block[i + 2] = gmul(s0, 0x0d) ^ gmul(s1, 0x09) ^ gmul(s2, 0x0e) ^ gmul(s3, 0x0b);
+                block[i + 3] = gmul(s0, 0x0b) ^ gmul(s1, 0x0d) ^ gmul(s2, 0x09) ^ gmul(s3, 0x0e);
+            }
+        }
+        let t = *block;
+        block[1] = t[13];
+        block[5] = t[1];
+        block[9] = t[5];
+        block[13] = t[9];
+        block[2] = t[10];
+        block[6] = t[14];
+        block[10] = t[2];
+        block[14] = t[6];
+        block[3] = t[7];
+        block[7] = t[11];
+        block[11] = t[15];
+        block[15] = t[3];
+        for b in block.iter_mut() {
+            *b = INV_SBOX[*b as usize];
+        }
+        for i in 0..16 {
+            block[i] ^= self.round_keys[0][i];
+        }
+    }
+
+    pub fn decrypt_cbc(&self, iv: &[u8; 16], data: &mut [u8]) {
+        let mut prev = *iv;
+        for chunk in data.chunks_exact_mut(16) {
+            let ct: [u8; 16] = chunk.try_into().unwrap();
+            let blk: &mut [u8; 16] = chunk.try_into().unwrap();
+            self.decrypt_block(blk);
+            for i in 0..16 {
+                blk[i] ^= prev[i];
+            }
+            prev = ct;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fips197_aes128_decrypt_vector() {
+        // Vector oficial FIPS 197 Apéndice B (AES-128)
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let pt: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let mut ct: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
+            0x0b, 0x32,
+        ];
+        Aes128::new(&key).decrypt_block(&mut ct);
+        assert_eq!(ct, pt);
+    }
 
     #[test]
     fn fips197_aes256_decrypt_vector() {

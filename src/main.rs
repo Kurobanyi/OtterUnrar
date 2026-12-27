@@ -7,9 +7,11 @@ mod aes;
 mod bit_input;
 mod blake2s;
 mod crc32;
+mod crypt_old;
 mod headers5;
 mod headers_old;
 mod ppmd;
+mod sha1;
 mod sha256;
 mod stream;
 mod unpack15;
@@ -24,7 +26,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use aes::Aes256;
+use aes::{Aes128, Aes256};
 use blake2s::Blake2sp;
 use crc32::crc32_update;
 use headers5::{RAR4_SIGNATURE, RAR5_SIGNATURE};
@@ -189,15 +191,13 @@ fn process_rar5_entry(
 fn process_old_entry(
     file: &mut File,
     entry: &OldFileEntry,
+    password: Option<&str>,
     unpacker15: &mut Option<Unpacker15>,
     unpacker20: &mut Option<Unpacker20>,
     unpacker30: &mut Option<Unpacker30>,
     stream_buf: &mut [u8],
     mut out_cb: impl FnMut(&[u8]),
 ) -> Result<(u64, u32), String> {
-    if entry.is_encrypted {
-        return Err("archivo RAR3/4 cifrado aún no soportado".to_string());
-    }
     if entry.split_before || entry.split_after {
         return Err("archivos RAR3/4 divididos aún no soportados".to_string());
     }
@@ -210,14 +210,58 @@ fn process_old_entry(
         out_cb(chunk);
     };
 
-    if entry.method == 0 {
-        stream_copy_range(file, entry.data_offset, entry.packed_size, stream_buf, &mut sink)
-            .map_err(|e| e.to_string())?;
-    } else if entry.unp_ver == 29 {
-        let mut packed = vec![0u8; entry.packed_size as usize];
+    // Archivos cifrados RAR3/4: siempre hay que leer todo el bloque cifrado
+    // a memoria, descifrarlo con AES-128-CBC (clave derivada de la
+    // contraseña + salt de 8 bytes) y recién entonces entregarlo, igual
+    // cifrado o no, al descompresor que corresponda según `unp_ver`.
+    let plain: Option<Vec<u8>> = if entry.is_encrypted {
+        // RAR 1.5 y 2.x usan cifrados propios (CRYPT_RAR15 / CRYPT_RAR20),
+        // todavía no portados. AES-128 solo aplica desde RAR 3.0.
+        if entry.unp_ver < 29 {
+            return Err(format!(
+                "cifrado de RAR v{} aún no soportado (solo RAR 3.x/4.x)",
+                entry.unp_ver
+            ));
+        }
+        let Some(pwd) = password else {
+            return Err("archivo RAR3/4 cifrado: pase -p<contraseña>".to_string());
+        };
+        let Some(salt) = entry.salt else {
+            return Err("archivo RAR3/4 cifrado sin salt en cabecera".to_string());
+        };
+        if entry.packed_size % 16 != 0 {
+            return Err("tamaño comprimido cifrado no es múltiplo de 16 bytes".to_string());
+        }
+        let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
+        let mut data = vec![0u8; entry.packed_size as usize];
         file.seek(SeekFrom::Start(entry.data_offset))
             .map_err(|e| e.to_string())?;
-        file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+        file.read_exact(&mut data).map_err(|e| e.to_string())?;
+        Aes128::new(&key).decrypt_cbc(&iv, &mut data);
+        Some(data)
+    } else {
+        None
+    };
+
+    if entry.method == 0 {
+        if let Some(data) = &plain {
+            let n = (entry.unpacked_size as usize).min(data.len());
+            sink(&data[..n]);
+        } else {
+            stream_copy_range(file, entry.data_offset, entry.packed_size, stream_buf, &mut sink)
+                .map_err(|e| e.to_string())?;
+        }
+    } else if entry.unp_ver == 29 {
+        let packed = match &plain {
+            Some(data) => data.clone(),
+            None => {
+                let mut packed = vec![0u8; entry.packed_size as usize];
+                file.seek(SeekFrom::Start(entry.data_offset))
+                    .map_err(|e| e.to_string())?;
+                file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+                packed
+            }
+        };
         if unpacker30.is_none() {
             *unpacker30 = Some(Unpacker30::new(entry.win_size));
         }
@@ -225,10 +269,16 @@ fn process_old_entry(
         u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
             .map_err(|e| e.to_string())?;
     } else if entry.unp_ver == 20 || entry.unp_ver == 26 {
-        let mut packed = vec![0u8; entry.packed_size as usize];
-        file.seek(SeekFrom::Start(entry.data_offset))
-            .map_err(|e| e.to_string())?;
-        file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+        let packed = match &plain {
+            Some(data) => data.clone(),
+            None => {
+                let mut packed = vec![0u8; entry.packed_size as usize];
+                file.seek(SeekFrom::Start(entry.data_offset))
+                    .map_err(|e| e.to_string())?;
+                file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+                packed
+            }
+        };
         if unpacker20.is_none() {
             *unpacker20 = Some(Unpacker20::new(entry.win_size));
         }
@@ -236,10 +286,16 @@ fn process_old_entry(
         u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
             .map_err(|e| e.to_string())?;
     } else if entry.unp_ver == 15 {
-        let mut packed = vec![0u8; entry.packed_size as usize];
-        file.seek(SeekFrom::Start(entry.data_offset))
-            .map_err(|e| e.to_string())?;
-        file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+        let packed = match &plain {
+            Some(data) => data.clone(),
+            None => {
+                let mut packed = vec![0u8; entry.packed_size as usize];
+                file.seek(SeekFrom::Start(entry.data_offset))
+                    .map_err(|e| e.to_string())?;
+                file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+                packed
+            }
+        };
         if unpacker15.is_none() {
             *unpacker15 = Some(Unpacker15::new(entry.win_size));
         }
@@ -406,6 +462,7 @@ fn main() {
                     match process_old_entry(
                         &mut file,
                         e,
+                        pwd_ref,
                         &mut unpacker15,
                         &mut unpacker20,
                         &mut unpacker30,
@@ -470,6 +527,7 @@ fn main() {
                     let res = process_old_entry(
                         &mut file,
                         e,
+                        pwd_ref,
                         &mut unpacker15,
                         &mut unpacker20,
                         &mut unpacker30,
@@ -514,6 +572,7 @@ fn main() {
                     let _ = process_old_entry(
                         &mut file,
                         e,
+                        pwd_ref,
                         &mut unpacker15,
                         &mut unpacker20,
                         &mut unpacker30,

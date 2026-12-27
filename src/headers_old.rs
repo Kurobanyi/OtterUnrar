@@ -26,6 +26,7 @@ pub const LHD_SOLID: u16 = 0x0010;
 pub const LHD_WINDOWMASK: u16 = 0x00E0;
 pub const LHD_DIRECTORY: u16 = 0x00E0;
 pub const LHD_LARGE: u16 = 0x0100;
+pub const LHD_SALT: u16 = 0x0400;
 pub const LONG_BLOCK: u16 = 0x8000;
 
 #[derive(Debug, Clone)]
@@ -45,6 +46,9 @@ pub struct OldFileEntry {
     pub packed_size: u64,
     pub crc32: u32,
     pub data_offset: u64,
+    /// Salt de 8 bytes (presente si `LHD_SALT`), necesario junto con la
+    /// contraseña para derivar la clave AES-128 de archivos cifrados.
+    pub salt: Option<[u8; 8]>,
 }
 
 #[derive(Debug)]
@@ -162,6 +166,14 @@ pub fn parse_rar_old_file(file: &mut File) -> Result<OldArchive, String> {
                 let raw_name = &hdr[off..name_end];
                 let name_bytes = raw_name.split(|&b| b == 0).next().unwrap_or(raw_name);
                 let name = String::from_utf8_lossy(name_bytes).into_owned();
+                off = name_end;
+
+                let salt = if (head_flags & LHD_SALT) != 0 && off + 8 <= hdr.len() {
+                    let s: [u8; 8] = hdr[off..off + 8].try_into().unwrap();
+                    Some(s)
+                } else {
+                    None
+                };
 
                 let mut is_dir = (head_flags & LHD_WINDOWMASK) == LHD_DIRECTORY;
                 if unp_ver < 20 && (file_attr & 0x10) != 0 {
@@ -188,6 +200,7 @@ pub fn parse_rar_old_file(file: &mut File) -> Result<OldArchive, String> {
                         packed_size,
                         crc32: file_crc,
                         data_offset: head_end,
+                        salt,
                     });
                 }
             }

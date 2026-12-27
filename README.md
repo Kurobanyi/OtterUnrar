@@ -9,19 +9,17 @@ Port progresivo en **Rust puro** (0 dependencias externas, 0 bloques `unsafe`) d
 ## Estado actual (`v0.6.0`, `7,050` líneas de Rust)
 
 - **RAR 5.0 / 7.0 (`src/headers5.rs`, `src/stream.rs`, `src/unpack50/`):** parser en streaming y en memoria, cabeceras cifradas (`-hp` / `HEAD5_CRYPT`), Huffman canónico, LZ, archivos sólidos y filtros `E8`, `E8E9`, `ARM` y `DELTA`.
-- **RAR 1.5–4.x (`src/headers_old.rs`, `src/unpack15.rs`, `src/unpack20.rs`, `src/unpack30.rs`, `src/ppmd.rs`):** parser en streaming con CRC16 y `LHD_LARGE`, descompresor **RAR 1.5 (`v15`)**, descompresor **RAR 2.x (`v20`/`v26`)** con predictor de audio multicanal, descompresor LZ **RAR 3.0 (`v29`)** y **PPMd completo en Rust seguro** (`coder`, `suballoc`, `model` con heap `Vec<u8>` y `UNIT_SIZE = 12`).
+- **RAR 1.5–4.x (`src/headers_old.rs`, `src/unpack15.rs`, `src/unpack20.rs`, `src/unpack30.rs`, `src/ppmd.rs`):** parser en streaming con CRC16 y `LHD_LARGE`, descompresor **RAR 1.5 (`v15`)**, descompresor **RAR 2.x (`v20`/`v26`)** con predictor de audio multicanal, descompresor **RAR 3.0 (`v29`)** con LZ, PPMd y filtros estándar `E8`, `E8E9`, `Itanium`, `Delta`, `RGB` y `Audio`. Implementación de PPMd (`coder`, `suballoc`, `model` con heap `Vec<u8>` y `UNIT_SIZE = 12`).
 - **Hashing (`src/crc32.rs`, `src/blake2s.rs`):** `CRC-32` Slicing-by-16 y `BLAKE2s`/`BLAKE2sp` (serial y paralelo en 4 hilos con `std::thread::scope`).
 - **Criptografía RAR 5.0 (`src/sha256.rs`, `src/aes.rs`, `src/stream.rs`):** `SHA-256`, `HMAC-SHA-256`, `PBKDF2`, `AES-256-CBC` (FIPS 197/180-4) y soporte CLI `-p<contraseña>` tanto para entradas como para cabeceras `-hp` (`psw_check` + `ConvertHashToMAC`).
 - **Criptografía RAR 1.3–4.x (`src/sha1.rs`, `src/crypt_old.rs`, `src/aes.rs`):** cifrados `CRYPT_RAR13`, `CRYPT_RAR15` y `CRYPT_RAR20`, `SHA-1` y AES-128-CBC (2^18 rondas, salt de 8 bytes) para archivos cifrados; soporte CLI `-p<contraseña>` para datos y cabeceras RAR3/4 (`-hp`).
 - **CLI (`src/main.rs`):** `l`, `t`, `x`, `e`, `p` y `bench`, con protección contra *path traversal* (`safe_join`).
 
-## Pendiente
+## Compatibilidad
 
-- Descompresión RAR 1.3 comprimida (la rutina de descifrado del flujo existe, pero el dispatcher todavía no tiene un unpacker v13).
-- Volúmenes múltiples (RAR3/4 y RAR5), incluidos archivos que continúan entre volúmenes.
-- Filtros RarVM personalizados de RAR 3.0 (`unpack30.rs`); los bloques LZ y PPMd RAR3 se decodifican, pero los filtros VM todavía devuelven un error explícito.
-
-El descifrado de cabeceras RAR3/4 (`-hp`) y los cifrados de datos RAR 1.3, 1.5, 2.x y 3.x/4.x ya están implementados en la rama `codex/finish-rust-port`.
+- Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `unrar-rs x ejemplo.part01.rar`.
+- UnRAR 7.2.4 reconoce seis filtros RarVM estándar. Esta implementación devuelve un error si encuentra otro programa RarVM.
+- El descifrado RAR 1.3 está disponible para entradas almacenadas con cabeceras del formato RAR 1.5–4.x. La descompresión v13 y las cabeceras RAR anteriores a la firma RAR 1.5 siguen fuera del alcance actual.
 
 ## Uso
 

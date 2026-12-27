@@ -4,9 +4,12 @@
 // which is proprietary.
 //
 // Port de `unpack30.cpp` (UnRAR 7.2.4): descompresor LZ de RAR 3.0 (v29).
-// Nota: bloques PPMd y bytecode RarVM personalizado se reportan explícitamente si aparecen.
+// Incluye los seis filtros estándar reconocidos por UnRAR 7.2.4.
+
+use std::collections::VecDeque;
 
 use crate::bit_input::BitInput;
+use crate::crc32::crc32;
 use crate::ppmd::ModelPpm;
 use crate::unpack50::{decode_number, make_decode_tables, DecodeTable};
 
@@ -17,6 +20,26 @@ const RC30: usize = 28;
 const BC30: usize = 20;
 const HUFF_TABLE_SIZE30: usize = NC30 + DC30 + RC30 + LDC30;
 const LOW_DIST_REP_COUNT: usize = 16;
+const MAX_FILTERS30: usize = 8192;
+const FILTER_BLOCK_LIMIT30: usize = 0x40000;
+
+const FILTER_NONE: u8 = 255;
+const FILTER_E8: u8 = 0;
+const FILTER_E8E9: u8 = 1;
+const FILTER_ITANIUM: u8 = 2;
+const FILTER_DELTA: u8 = 3;
+const FILTER_RGB: u8 = 4;
+const FILTER_AUDIO: u8 = 5;
+
+#[derive(Clone)]
+struct UnpackFilter30 {
+    filter_type: u8,
+    block_start: u64,
+    block_length: usize,
+    channels: usize,
+    pos_r: usize,
+    width: usize,
+}
 
 const L_DECODE: [usize; 28] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
@@ -47,6 +70,242 @@ fn build_dist_tables() -> ([usize; DC30], [usize; DC30]) {
     (ddecode, dbits)
 }
 
+fn read_filter_bits(inp: &mut BitInput<'_>, count: usize) -> Result<u32, &'static str> {
+    let value = inp.getbits() >> (16 - count);
+    inp.addbits(count);
+    if inp.in_addr > inp.buf.len() || (inp.in_addr == inp.buf.len() && inp.in_bit != 0) {
+        return Err("Código de filtro RAR3 truncado");
+    }
+    Ok(value)
+}
+
+fn vm_read_data(inp: &mut BitInput<'_>) -> Result<u32, &'static str> {
+    match read_filter_bits(inp, 2)? {
+        0 => read_filter_bits(inp, 4),
+        1 => {
+            let high = read_filter_bits(inp, 4)?;
+            if high == 0 {
+                Ok(0xffff_ff00 | read_filter_bits(inp, 8)?)
+            } else {
+                Ok((high << 4) | read_filter_bits(inp, 4)?)
+            }
+        }
+        2 => read_filter_bits(inp, 16),
+        _ => Ok((read_filter_bits(inp, 16)? << 16) | read_filter_bits(inp, 16)?),
+    }
+}
+
+fn standard_filter_type(code: &[u8]) -> u8 {
+    if code.is_empty() || code[1..].iter().fold(0u8, |sum, b| sum ^ b) != code[0] {
+        return FILTER_NONE;
+    }
+    match (code.len(), crc32(code)) {
+        (53, 0xad57_6887) => FILTER_E8,
+        (57, 0x3cd7_e57e) => FILTER_E8E9,
+        (120, 0x3769_893f) => FILTER_ITANIUM,
+        (29, 0x0e06_077d) => FILTER_DELTA,
+        (149, 0x1c2c_5dc8) => FILTER_RGB,
+        (216, 0xbc85_e701) => FILTER_AUDIO,
+        _ => FILTER_NONE,
+    }
+}
+
+fn read_vm_code(mut byte: impl FnMut() -> Result<u8, &'static str>) -> Result<(u8, Vec<u8>), &'static str> {
+    let first = byte()?;
+    let length = match (first & 7) as usize + 1 {
+        7 => byte()? as usize + 7,
+        8 => u16::from_be_bytes([byte()?, byte()?]) as usize,
+        size => size,
+    };
+    if length == 0 {
+        return Err("Longitud de código VM RAR3 inválida");
+    }
+    let code = (0..length).map(|_| byte()).collect::<Result<Vec<_>, _>>()?;
+    Ok((first, code))
+}
+
+fn vm_get_bits(data: &[u8], bit_pos: usize, bit_count: usize) -> u32 {
+    let mut out = 0u32;
+    for bit in 0..bit_count {
+        let pos = bit_pos + bit;
+        if pos / 8 < data.len() {
+            out |= (((data[pos / 8] >> (pos & 7)) & 1) as u32) << bit;
+        }
+    }
+    out
+}
+
+fn vm_set_bits(data: &mut [u8], bit_pos: usize, bit_count: usize, value: u32) {
+    for bit in 0..bit_count {
+        let pos = bit_pos + bit;
+        if pos / 8 >= data.len() {
+            break;
+        }
+        let mask = 1u8 << (pos & 7);
+        if (value >> bit) & 1 != 0 {
+            data[pos / 8] |= mask;
+        } else {
+            data[pos / 8] &= !mask;
+        }
+    }
+}
+
+fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_offset: u64) -> Option<bool> {
+    let data_size = src.len();
+    match flt.filter_type {
+        FILTER_E8 | FILTER_E8E9 => {
+            if data_size < 4 || data_size > FILTER_BLOCK_LIMIT30 {
+                return None;
+            }
+            let mut pos = 0usize;
+            while pos + 4 < data_size {
+                let opcode = src[pos];
+                pos += 1;
+                if opcode == 0xe8 || (flt.filter_type == FILTER_E8E9 && opcode == 0xe9) {
+                    let offset = (pos as u32).wrapping_add(file_offset as u32);
+                    let addr = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+                    if addr & 0x8000_0000 != 0 {
+                        if addr.wrapping_add(offset) & 0x8000_0000 == 0 {
+                            src[pos..pos + 4].copy_from_slice(&addr.wrapping_add(0x0100_0000).to_le_bytes());
+                        }
+                    } else if addr.wrapping_sub(0x0100_0000) & 0x8000_0000 != 0 {
+                        src[pos..pos + 4].copy_from_slice(&addr.wrapping_sub(offset).to_le_bytes());
+                    }
+                    pos += 4;
+                }
+            }
+            Some(false)
+        }
+        FILTER_ITANIUM => {
+            if data_size < 21 || data_size > FILTER_BLOCK_LIMIT30 {
+                return None;
+            }
+            let mut cur = 0usize;
+            let mut file_offset = (file_offset as u32) >> 4;
+            const MASKS: [u8; 16] = [4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0];
+            while cur < data_size - 21 {
+                let byte = (src[cur] & 0x1f) as i32 - 0x10;
+                if byte >= 0 {
+                    let cmd_mask = MASKS[byte as usize];
+                    for i in 0..3 {
+                        if cmd_mask & (1 << i) != 0 {
+                            let start = i * 41 + 5;
+                            if vm_get_bits(&src[cur..], start + 37, 4) == 5 {
+                                let offset = vm_get_bits(&src[cur..], start + 13, 20);
+                                vm_set_bits(&mut src[cur..], start + 13, 20, offset.wrapping_sub(file_offset) & 0x000f_ffff);
+                            }
+                        }
+                    }
+                }
+                cur += 16;
+                file_offset = file_offset.wrapping_add(1);
+            }
+            Some(false)
+        }
+        FILTER_DELTA => {
+            let channels = flt.channels;
+            if data_size > FILTER_BLOCK_LIMIT30 / 2 || channels == 0 || channels > 1024 {
+                return None;
+            }
+            dst.clear();
+            dst.resize(data_size, 0);
+            let mut src_pos = 0usize;
+            for channel in 0..channels {
+                let mut prev = 0u8;
+                let mut dest = channel;
+                while dest < data_size {
+                    prev = prev.wrapping_sub(src[src_pos]);
+                    dst[dest] = prev;
+                    src_pos += 1;
+                    dest += channels;
+                }
+            }
+            Some(true)
+        }
+        FILTER_RGB => {
+            let width = flt.width.checked_sub(3)?;
+            if data_size < 3 || data_size > FILTER_BLOCK_LIMIT30 / 2 || width > data_size || flt.pos_r > 2 {
+                return None;
+            }
+            dst.clear();
+            dst.resize(data_size, 0);
+            let mut src_pos = 0usize;
+            for channel in 0..3 {
+                let mut prev = 0usize;
+                let mut i = channel;
+                while i < data_size {
+                    let predicted = if i >= width + 3 {
+                        let upper = dst[i - width] as i32;
+                        let upper_left = dst[i - width - 3] as i32;
+                        let p = prev as i32 + upper - upper_left;
+                        let pa = p.abs_diff(prev as i32);
+                        let pb = p.abs_diff(upper);
+                        let pc = p.abs_diff(upper_left);
+                        if pa <= pb && pa <= pc { prev } else if pb <= pc { upper as usize } else { upper_left as usize }
+                    } else { prev };
+                    prev = predicted.wrapping_sub(src[src_pos] as usize) & 0xff;
+                    dst[i] = prev as u8;
+                    src_pos += 1;
+                    i += 3;
+                }
+            }
+            for i in (flt.pos_r..data_size.saturating_sub(2)).step_by(3) {
+                let green = dst[i + 1];
+                dst[i] = dst[i].wrapping_add(green);
+                dst[i + 2] = dst[i + 2].wrapping_add(green);
+            }
+            Some(true)
+        }
+        FILTER_AUDIO => {
+            let channels = flt.channels;
+            if data_size > FILTER_BLOCK_LIMIT30 / 2 || channels == 0 || channels > 128 {
+                return None;
+            }
+            dst.clear();
+            dst.resize(data_size, 0);
+            let mut src_pos = 0usize;
+            for channel in 0..channels {
+                let mut prev_byte = 0i32;
+                let mut prev_delta = 0i32;
+                let mut dif = [0u64; 7];
+                let (mut d1, mut d2, mut d3) = (0i32, 0i32, 0i32);
+                let (mut k1, mut k2, mut k3) = (0i32, 0i32, 0i32);
+                let mut byte_count = 0usize;
+                let mut i = channel;
+                while i < data_size {
+                    d3 = d2;
+                    d2 = prev_delta - d1;
+                    d1 = prev_delta;
+                    let predicted = (8 * prev_byte + k1 * d1 + k2 * d2 + k3 * d3) >> 3;
+                    let cur_byte = src[src_pos];
+                    let decoded = ((predicted & 0xff) - cur_byte as i32) as u8;
+                    dst[i] = decoded;
+                    prev_delta = decoded.wrapping_sub(prev_byte as u8) as i8 as i32;
+                    prev_byte = decoded as i32;
+                    let d = cur_byte as i8 as i32 * 8;
+                    let terms = [d, d-d1, d+d1, d-d2, d+d2, d-d3, d+d3];
+                    for j in 0..7 { dif[j] += terms[j].unsigned_abs() as u64; }
+                    if byte_count & 0x1f == 0 {
+                        let mut best = 0usize;
+                        for j in 1..7 { if dif[j] < dif[best] { best = j; } }
+                        dif.fill(0);
+                        match best {
+                            1 => k1 = (k1 - 1).max(-17), 2 => k1 = (k1 + 1).min(16),
+                            3 => k2 = (k2 - 1).max(-17), 4 => k2 = (k2 + 1).min(16),
+                            5 => k3 = (k3 - 1).max(-17), 6 => k3 = (k3 + 1).min(16), _ => {}
+                        }
+                    }
+                    src_pos += 1;
+                    i += channels;
+                    byte_count += 1;
+                }
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default, Clone)]
 struct BlockTables30 {
     ld: DecodeTable,
@@ -71,6 +330,12 @@ pub struct Unpacker30 {
     old_table: [u8; HUFF_TABLE_SIZE30],
     tables: BlockTables30,
     tables_read: bool,
+    filters: VecDeque<UnpackFilter30>,
+    filter_types: Vec<u8>,
+    old_filter_lengths: Vec<usize>,
+    last_filter: usize,
+    filter_src: Vec<u8>,
+    filter_dst: Vec<u8>,
     is_ppm: bool,
     ppm_esc_char: u8,
     ppm: ModelPpm,
@@ -80,7 +345,7 @@ pub struct Unpacker30 {
 
 impl Unpacker30 {
     pub fn new(win_size: usize) -> Self {
-        let ws = win_size.next_power_of_two().max(0x10000);
+        let ws = win_size.max(FILTER_BLOCK_LIMIT30 + 288).next_power_of_two();
         Self {
             window: vec![0u8; ws],
             win_mask: ws - 1,
@@ -96,6 +361,12 @@ impl Unpacker30 {
             old_table: [0u8; HUFF_TABLE_SIZE30],
             tables: BlockTables30::default(),
             tables_read: false,
+            filters: VecDeque::new(),
+            filter_types: Vec::new(),
+            old_filter_lengths: Vec::new(),
+            last_filter: 0,
+            filter_src: Vec::new(),
+            filter_dst: Vec::new(),
             is_ppm: false,
             ppm_esc_char: 2,
             ppm: ModelPpm::default(),
@@ -135,42 +406,145 @@ impl Unpacker30 {
         }
     }
 
-    fn flush_window(&mut self, out: &mut impl FnMut(&[u8])) {
-        if self.written_file_size >= self.dest_unp_size {
-            self.wr_ptr = self.unp_ptr;
-            return;
-        }
-        let emit = |slice: &[u8], written: &mut u64, dest: u64, cb: &mut dyn FnMut(&[u8])| {
-            if *written >= dest {
-                return;
+    fn add_filter(&mut self, flags: u8, code: &[u8]) -> Result<(), &'static str> {
+        let mut inp = BitInput::new(code);
+        let index = if flags & 0x80 != 0 {
+            match vm_read_data(&mut inp)? {
+                0 => {
+                    if !self.filters.is_empty() {
+                        return Err("Reinicio RarVM con filtros pendientes");
+                    }
+                    self.filter_types.clear();
+                    self.old_filter_lengths.clear();
+                    0
+                }
+                value => (value - 1) as usize,
             }
-            let left = (dest - *written) as usize;
-            let n = slice.len().min(left);
-            cb(&slice[..n]);
-            *written += slice.len() as u64;
+        } else {
+            self.last_filter
         };
-        if self.unp_ptr < self.wr_ptr {
-            emit(
-                &self.window[self.wr_ptr..self.win_size],
-                &mut self.written_file_size,
-                self.dest_unp_size,
-                out,
-            );
-            emit(
-                &self.window[..self.unp_ptr],
-                &mut self.written_file_size,
-                self.dest_unp_size,
-                out,
-            );
-        } else if self.unp_ptr > self.wr_ptr {
-            emit(
-                &self.window[self.wr_ptr..self.unp_ptr],
-                &mut self.written_file_size,
-                self.dest_unp_size,
-                out,
-            );
+        if index > self.filter_types.len() || index >= MAX_FILTERS30
+            || self.filters.len() >= MAX_FILTERS30
+        {
+            return Err("Índice o número de filtros RAR3 inválido");
         }
-        self.wr_ptr = self.unp_ptr;
+
+        let mut offset = vm_read_data(&mut inp)?;
+        if flags & 0x40 != 0 {
+            offset = offset.wrapping_add(258);
+        }
+        if offset as usize >= self.win_size {
+            return Err("Posición de filtro RAR3 fuera de la ventana");
+        }
+        let length = if flags & 0x20 != 0 {
+            vm_read_data(&mut inp)? as usize
+        } else {
+            self.old_filter_lengths.get(index).copied().unwrap_or(0)
+        };
+        if length == 0 || length > FILTER_BLOCK_LIMIT30 {
+            return Err("Tamaño de filtro RAR3 inválido");
+        }
+
+        let mut regs = [0u32; 7];
+        regs[4] = length as u32;
+        if flags & 0x10 != 0 {
+            let mask = read_filter_bits(&mut inp, 7)?;
+            for (i, register) in regs.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    *register = vm_read_data(&mut inp)?;
+                }
+            }
+        }
+        if regs[4] as usize != length {
+            return Err("Tamaño de salida RarVM distinto del bloque");
+        }
+
+        let filter_type = if let Some(&filter_type) = self.filter_types.get(index) {
+            self.old_filter_lengths[index] = length;
+            filter_type
+        } else {
+            let size = vm_read_data(&mut inp)? as usize;
+            if size == 0 || size > code.len().saturating_sub(inp.in_addr) {
+                return Err("Programa RarVM truncado");
+            }
+            let program = (0..size).map(|_| read_filter_bits(&mut inp, 8).map(|b| b as u8))
+                .collect::<Result<Vec<_>, _>>()?;
+            let filter_type = standard_filter_type(&program);
+            if filter_type == FILTER_NONE {
+                return Err("Programa RarVM desconocido: UnRAR 7.2.4 reconoce seis filtros estándar");
+            }
+            self.filter_types.push(filter_type);
+            self.old_filter_lengths.push(length);
+            filter_type
+        };
+
+        let pending = (self.unp_ptr.wrapping_sub(self.wr_ptr)) & self.win_mask;
+        let start = self.written_file_size + pending as u64 + u64::from(offset);
+        if let Some(previous) = self.filters.back() {
+            let same_block = start == previous.block_start && length == previous.block_length;
+            if !same_block && start < previous.block_start + previous.block_length as u64 {
+                return Err("Filtros RAR3 superpuestos");
+            }
+        }
+        self.filters.push_back(UnpackFilter30 {
+            filter_type,
+            block_start: start,
+            block_length: length,
+            channels: regs[0] as usize,
+            width: regs[0] as usize,
+            pos_r: regs[1] as usize,
+        });
+        self.last_filter = index;
+        Ok(())
+    }
+
+    fn flush_window(&mut self, out: &mut impl FnMut(&[u8])) -> Result<(), &'static str> {
+        let mut available = self.unp_ptr.wrapping_sub(self.wr_ptr) & self.win_mask;
+        if available as u64 > self.dest_unp_size - self.written_file_size {
+            return Err("Salida RAR3 mayor al tamaño declarado");
+        }
+
+        while available > 0 {
+            let filter = self.filters.front();
+            let plain = match filter {
+                Some(filter) => (filter.block_start - self.written_file_size).min(available as u64) as usize,
+                None => available,
+            };
+            if plain > 0 {
+                let first = plain.min(self.win_size - self.wr_ptr);
+                out(&self.window[self.wr_ptr..self.wr_ptr + first]);
+                if first < plain {
+                    out(&self.window[..plain - first]);
+                }
+                self.wr_ptr = (self.wr_ptr + plain) & self.win_mask;
+                self.written_file_size += plain as u64;
+                available -= plain;
+                continue;
+            }
+
+            let length = filter.unwrap().block_length;
+            if length > available {
+                break;
+            }
+            let first = length.min(self.win_size - self.wr_ptr);
+            self.filter_src.clear();
+            self.filter_src.extend_from_slice(&self.window[self.wr_ptr..self.wr_ptr + first]);
+            self.filter_src.extend_from_slice(&self.window[..length - first]);
+            while self.filters.front().is_some_and(|f| f.block_start == self.written_file_size) {
+                let filter = self.filters.pop_front().unwrap();
+                let swapped = apply_filter30(
+                    &mut self.filter_src, &mut self.filter_dst, &filter, self.written_file_size,
+                ).ok_or("Parámetros de filtro RAR3 inválidos")?;
+                if swapped {
+                    std::mem::swap(&mut self.filter_src, &mut self.filter_dst);
+                }
+            }
+            out(&self.filter_src);
+            self.wr_ptr = (self.wr_ptr + length) & self.win_mask;
+            self.written_file_size += length as u64;
+            available -= length;
+        }
+        Ok(())
     }
 
     fn read_tables30(&mut self, inp: &mut BitInput<'_>) -> Result<(), &'static str> {
@@ -306,7 +680,11 @@ impl Unpacker30 {
             self.wr_ptr = 0;
             self.prev_ptr = 0;
             self.first_win_done = false;
+            self.filter_types.clear();
+            self.old_filter_lengths.clear();
+            self.last_filter = 0;
         }
+        self.filters.clear();
         self.written_file_size = 0;
         self.dest_unp_size = unpacked_size;
 
@@ -324,13 +702,10 @@ impl Unpacker30 {
             self.first_win_done |= self.prev_ptr > self.unp_ptr;
             self.prev_ptr = self.unp_ptr;
 
-            if ((self.wr_ptr.wrapping_sub(self.unp_ptr)) & self.win_mask) <= 260
+            if ((self.wr_ptr.wrapping_sub(self.unp_ptr)) & self.win_mask) <= 288
                 && self.wr_ptr != self.unp_ptr
             {
-                self.flush_window(&mut out);
-                if self.written_file_size >= self.dest_unp_size {
-                    return Ok(());
-                }
+                self.flush_window(&mut out)?;
             }
             if self.is_ppm {
                 let Some(ch) = self.ppm.decode_char(&mut inp) else {
@@ -350,7 +725,13 @@ impl Unpacker30 {
                             continue;
                         }
                         2 => break,
-                        3 => return Err("Filtro VM PPMd RAR3 (rarvm.cpp) aún no portado"),
+                        3 => {
+                            let (flags, code) = read_vm_code(|| {
+                                self.ppm.decode_char(&mut inp).ok_or("Filtro PPMd RAR3 truncado")
+                            })?;
+                            self.add_filter(flags, &code)?;
+                            continue;
+                        }
                         4 => {
                             let mut distance = 0usize;
                             let mut length = 0usize;
@@ -450,27 +831,19 @@ impl Unpacker30 {
                 continue;
             }
             if number == 256 {
-                let new_table = (inp.getbits() & 0x8000) != 0;
-                inp.addbits(1);
-                let new_file = if new_table {
-                    false
-                } else {
-                    let nf = (inp.getbits() & 0x8000) != 0;
+                if inp.getbits() & 0x8000 != 0 {
                     inp.addbits(1);
-                    nf
-                };
-                if new_table {
                     self.read_tables30(&mut inp)?;
                     continue;
                 }
-                if new_file {
-                    break;
-                }
-                self.read_tables30(&mut inp)?;
-                continue;
+                self.tables_read = inp.getbits() & 0x4000 == 0;
+                inp.addbits(2);
+                break;
             }
             if number == 257 {
-                return Err("Filtro VM RAR3 (rarvm.cpp) aún no portado");
+                let (flags, code) = read_vm_code(|| read_filter_bits(&mut inp, 8).map(|b| b as u8))?;
+                self.add_filter(flags, &code)?;
+                continue;
             }
             if number == 258 {
                 if self.last_length != 0 {
@@ -510,7 +883,10 @@ impl Unpacker30 {
             self.copy_string(2, distance);
         }
 
-        self.flush_window(&mut out);
+        self.flush_window(&mut out)?;
+        if !self.filters.is_empty() || self.written_file_size != self.dest_unp_size {
+            return Err("Salida o filtro RAR3 truncado");
+        }
         Ok(())
     }
 }

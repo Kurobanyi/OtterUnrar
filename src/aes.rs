@@ -45,16 +45,20 @@ fn xtime(x: u8) -> u8 {
 }
 
 #[inline]
-fn gmul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0u8;
-    for _ in 0..8 {
-        if (b & 1) != 0 {
-            p ^= a;
-        }
-        a = xtime(a);
-        b >>= 1;
+fn inverse_mix_columns(block: &mut [u8; 16]) {
+    for column in block.chunks_exact_mut(4) {
+        let opposite_even = xtime(xtime(column[0] ^ column[2]));
+        let opposite_odd = xtime(xtime(column[1] ^ column[3]));
+        let a = column[0] ^ opposite_even;
+        let b = column[1] ^ opposite_odd;
+        let c = column[2] ^ opposite_even;
+        let d = column[3] ^ opposite_odd;
+        let parity = a ^ b ^ c ^ d;
+        column[0] = a ^ parity ^ xtime(a ^ b);
+        column[1] = b ^ parity ^ xtime(b ^ c);
+        column[2] = c ^ parity ^ xtime(c ^ d);
+        column[3] = d ^ parity ^ xtime(d ^ a);
     }
-    p
 }
 
 #[allow(dead_code)]
@@ -127,17 +131,7 @@ impl Aes256 {
                 block[i] ^= self.round_keys[r][i];
             }
             // InvMixColumns
-            for c in 0..4 {
-                let i = c * 4;
-                let s0 = block[i];
-                let s1 = block[i + 1];
-                let s2 = block[i + 2];
-                let s3 = block[i + 3];
-                block[i] = gmul(s0, 0x0e) ^ gmul(s1, 0x0b) ^ gmul(s2, 0x0d) ^ gmul(s3, 0x09);
-                block[i + 1] = gmul(s0, 0x09) ^ gmul(s1, 0x0e) ^ gmul(s2, 0x0b) ^ gmul(s3, 0x0d);
-                block[i + 2] = gmul(s0, 0x0d) ^ gmul(s1, 0x09) ^ gmul(s2, 0x0e) ^ gmul(s3, 0x0b);
-                block[i + 3] = gmul(s0, 0x0b) ^ gmul(s1, 0x0d) ^ gmul(s2, 0x09) ^ gmul(s3, 0x0e);
-            }
+            inverse_mix_columns(block);
         }
         // Final round
         let t = *block;
@@ -236,17 +230,7 @@ impl Aes128 {
             for i in 0..16 {
                 block[i] ^= self.round_keys[r][i];
             }
-            for c in 0..4 {
-                let i = c * 4;
-                let s0 = block[i];
-                let s1 = block[i + 1];
-                let s2 = block[i + 2];
-                let s3 = block[i + 3];
-                block[i] = gmul(s0, 0x0e) ^ gmul(s1, 0x0b) ^ gmul(s2, 0x0d) ^ gmul(s3, 0x09);
-                block[i + 1] = gmul(s0, 0x09) ^ gmul(s1, 0x0e) ^ gmul(s2, 0x0b) ^ gmul(s3, 0x0d);
-                block[i + 2] = gmul(s0, 0x0d) ^ gmul(s1, 0x09) ^ gmul(s2, 0x0e) ^ gmul(s3, 0x0b);
-                block[i + 3] = gmul(s0, 0x0b) ^ gmul(s1, 0x0d) ^ gmul(s2, 0x09) ^ gmul(s3, 0x0e);
-            }
+            inverse_mix_columns(block);
         }
         let t = *block;
         block[1] = t[13];

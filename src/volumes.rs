@@ -123,6 +123,11 @@ impl Header for StreamEntry {
         self.split_after = next.split_after;
         self.crc32 = next.crc32;
         self.blake2sp = next.blake2sp;
+        // La primera parte aporta el IV para el flujo CBC. La última indica
+        // si el hash de los datos descomprimidos está autenticado.
+        if let (Some(first), Some(last)) = (&mut self.crypt, &next.crypt) {
+            first.use_hash_mac = last.use_hash_mac;
+        }
         Ok(())
     }
 }

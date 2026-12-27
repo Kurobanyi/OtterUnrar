@@ -222,6 +222,7 @@ fn process_old_entry(
         file.seek(SeekFrom::Start(entry.data_offset)).map_err(|e| e.to_string())?;
         file.read_exact(&mut data).map_err(|e| e.to_string())?;
         match entry.unp_ver {
+            13 => crypt_old::rar13_decrypt(&mut data, pwd),
             15 => crypt_old::rar15_decrypt(&mut data, pwd),
             20 | 26 => crypt_old::rar20_decrypt(&mut data, pwd)?,
             29..=u8::MAX => {

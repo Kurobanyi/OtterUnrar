@@ -163,8 +163,24 @@ fn rar20_crypt_block(block: &mut [u8; 16], keys: &mut [u32; 4], subst: &[u8; 256
     block[4..8].copy_from_slice(&(d ^ keys[1]).to_le_bytes());
     block[8..12].copy_from_slice(&(a ^ keys[2]).to_le_bytes());
     block[12..16].copy_from_slice(&(b ^ keys[3]).to_le_bytes());
-    rar20_update_keys(keys, if decrypt { &input } else { block });
+    if decrypt { rar20_update_keys(keys, &input); } else { rar20_update_keys(keys, block); }
 }
+pub fn rar13_decrypt(data: &mut [u8], password: &str) {
+    let password = password.as_bytes();
+    let password = &password[..password.len().min(127)];
+    let mut key = [0u8; 3];
+    for &byte in password {
+        key[0] = key[0].wrapping_add(byte);
+        key[1] ^= byte;
+        key[2] = key[2].wrapping_add(byte).rotate_left(1);
+    }
+    for byte in data {
+        key[1] = key[1].wrapping_add(key[2]);
+        key[0] = key[0].wrapping_add(key[1]);
+        *byte = byte.wrapping_sub(key[0]);
+    }
+}
+
 pub fn rar15_decrypt(data: &mut [u8], password: &str) {
     let p = password.as_bytes();
     let p = &p[..p.len().min(127)];

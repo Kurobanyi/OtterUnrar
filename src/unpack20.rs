@@ -432,3 +432,30 @@ impl Unpacker20 {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack20_empty_entry_returns_ok() {
+        let mut u = Unpacker20::new(0x10000);
+        let mut out = Vec::new();
+        u.unpack_entry(&[], 0, false, |c| out.extend_from_slice(c))
+            .unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn unpack20_decode_audio_updates_state() {
+        let mut u = Unpacker20::new(0x10000);
+        u.channels = 1;
+        u.cur_channel = 0;
+        let b1 = u.decode_audio(0);
+        let b2 = u.decode_audio(5);
+        assert_eq!(b1, 0);
+        assert_eq!(b2, 251);
+        assert_eq!(u.aud_v[0].byte_count, 2);
+    }
+}
+

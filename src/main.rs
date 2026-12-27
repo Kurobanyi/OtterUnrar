@@ -12,6 +12,7 @@ mod headers_old;
 mod ppmd;
 mod sha256;
 mod stream;
+mod unpack15;
 mod unpack20;
 mod unpack30;
 mod unpack50;
@@ -30,6 +31,7 @@ use headers5::{RAR4_SIGNATURE, RAR5_SIGNATURE};
 use headers_old::{parse_rar_old_file, OldFileEntry};
 use sha256::{hmac_sha256, pbkdf2_rar5};
 use stream::{parse_rar5_file, StreamEntry};
+use unpack15::Unpacker15;
 use unpack20::Unpacker20;
 use unpack30::Unpacker30;
 use unpack50::Unpacker50;
@@ -187,6 +189,7 @@ fn process_rar5_entry(
 fn process_old_entry(
     file: &mut File,
     entry: &OldFileEntry,
+    unpacker15: &mut Option<Unpacker15>,
     unpacker20: &mut Option<Unpacker20>,
     unpacker30: &mut Option<Unpacker30>,
     stream_buf: &mut [u8],
@@ -232,6 +235,17 @@ fn process_old_entry(
         let u = unpacker20.as_mut().unwrap();
         u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
             .map_err(|e| e.to_string())?;
+    } else if entry.unp_ver == 15 {
+        let mut packed = vec![0u8; entry.packed_size as usize];
+        file.seek(SeekFrom::Start(entry.data_offset))
+            .map_err(|e| e.to_string())?;
+        file.read_exact(&mut packed).map_err(|e| e.to_string())?;
+        if unpacker15.is_none() {
+            *unpacker15 = Some(Unpacker15::new(entry.win_size));
+        }
+        let u = unpacker15.as_mut().unwrap();
+        u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
+            .map_err(|e| e.to_string())?;
     } else {
         return Err(format!(
             "compresión RAR v{} método m{} aún pendiente",
@@ -256,7 +270,7 @@ fn detect_format(file: &mut File) -> Result<u8, String> {
 }
 
 fn print_usage() {
-    eprintln!("unrar-rs 0.4.0 — Port progresivo a Rust puro de UnRAR 7.2.4");
+    eprintln!("unrar-rs 0.5.0 — Port progresivo a Rust puro de UnRAR 7.2.4");
     eprintln!("Uso:");
     eprintln!("  unrar-rs l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
     eprintln!("  unrar-rs t [-p<pass>] <archivo.rar>          Verificar CRC32/BLAKE2sp y descompresión");
@@ -381,6 +395,7 @@ fn main() {
                 }
             }
             "t" => {
+                let mut unpacker15 = None;
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
                 let mut failed = 0usize;
@@ -391,6 +406,7 @@ fn main() {
                     match process_old_entry(
                         &mut file,
                         e,
+                        &mut unpacker15,
                         &mut unpacker20,
                         &mut unpacker30,
                         &mut stream_buf,
@@ -418,6 +434,7 @@ fn main() {
             "x" | "e" => {
                 let dest = PathBuf::from(dest_arg.unwrap_or("."));
                 let _ = fs::create_dir_all(&dest);
+                let mut unpacker15 = None;
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
                 let mut failed = 0usize;
@@ -453,6 +470,7 @@ fn main() {
                     let res = process_old_entry(
                         &mut file,
                         e,
+                        &mut unpacker15,
                         &mut unpacker20,
                         &mut unpacker30,
                         &mut stream_buf,
@@ -486,6 +504,7 @@ fn main() {
             "p" => {
                 let stdout = io::stdout();
                 let mut handle = io::BufWriter::new(stdout.lock());
+                let mut unpacker15 = None;
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
                 for e in &archive.entries {
@@ -495,6 +514,7 @@ fn main() {
                     let _ = process_old_entry(
                         &mut file,
                         e,
+                        &mut unpacker15,
                         &mut unpacker20,
                         &mut unpacker30,
                         &mut stream_buf,

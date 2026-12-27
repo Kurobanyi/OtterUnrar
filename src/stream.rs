@@ -387,3 +387,113 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
 
     Ok(StreamArchive5 { entries, is_solid })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crc32::crc32;
+    use std::io::Write;
+
+    fn push_vint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build_block(htype: u64, hflags: u64, body: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        push_vint(&mut inner, htype);
+        push_vint(&mut inner, hflags);
+        inner.extend_from_slice(body);
+
+        let mut size_plus_inner = Vec::new();
+        push_vint(&mut size_plus_inner, inner.len() as u64);
+        size_plus_inner.extend_from_slice(&inner);
+
+        let c = crc32(&size_plus_inner);
+        let mut out = Vec::with_capacity(4 + size_plus_inner.len());
+        out.extend_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&size_plus_inner);
+        out
+    }
+
+    #[test]
+    fn stream_rar5_requires_password_for_head5_crypt() {
+        let mut rar = Vec::new();
+        rar.extend_from_slice(&crate::headers5::RAR5_SIGNATURE);
+        // HEAD5_CRYPT (type=4): kdf_count (1 byte) + salt (16 bytes) + iv (16 bytes)
+        let mut crypt_body = Vec::new();
+        push_vint(&mut crypt_body, 0); // crypt version 0
+        push_vint(&mut crypt_body, 0); // enc flags 0
+        crypt_body.push(15); // kdf_count
+        crypt_body.extend_from_slice(&[0x11u8; 16]); // salt
+        crypt_body.extend_from_slice(&[0x22u8; 16]); // iv
+        rar.extend_from_slice(&build_block(HEAD5_CRYPT, 0, &crypt_body));
+
+        let path = std::env::temp_dir().join("unrar_rs_test_crypt.rar");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&rar).unwrap();
+        }
+        let mut f = File::open(&path).unwrap();
+        let err = parse_rar5_file(&mut f, None).err().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("-p"));
+    }
+
+    #[test]
+    fn stream_rar5_parses_store_file_and_endarc() {
+        let mut rar = Vec::new();
+        rar.extend_from_slice(&crate::headers5::RAR5_SIGNATURE);
+        // HEAD5_MAIN (type=1): main_flags=0
+        rar.extend_from_slice(&build_block(HEAD5_MAIN, 0, &[0u8]));
+
+        // HEAD5_FILE (type=2): file_flags=0, unpacked_size=4, attr=0, comp_info=0, host_os=0, name="a.txt"
+        let payload = b"hola";
+        let mut fbody = Vec::new();
+        push_vint(&mut fbody, 0); // file_flags
+        push_vint(&mut fbody, payload.len() as u64); // unpacked_size
+        push_vint(&mut fbody, 0); // attr
+        push_vint(&mut fbody, 0); // comp_info (method=0, v50)
+        push_vint(&mut fbody, 0); // host_os
+        push_vint(&mut fbody, 5); // name_len
+        fbody.extend_from_slice(b"a.txt");
+        let mut fh = Vec::new();
+        push_vint(&mut fh, HEAD5_FILE);
+        push_vint(&mut fh, HFL_DATA);
+        push_vint(&mut fh, payload.len() as u64);
+        fh.extend_from_slice(&fbody);
+        let mut sized = Vec::new();
+        push_vint(&mut sized, fh.len() as u64);
+        sized.extend_from_slice(&fh);
+        let c = crc32(&sized);
+        rar.extend_from_slice(&c.to_le_bytes());
+        rar.extend_from_slice(&sized);
+        rar.extend_from_slice(&payload[..]);
+
+        // HEAD5_ENDARC (type=5)
+        rar.extend_from_slice(&build_block(HEAD5_ENDARC, 0, &[0u8]));
+
+        let path = std::env::temp_dir().join("unrar_rs_test_store.rar");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&rar).unwrap();
+        }
+        let mut f = File::open(&path).unwrap();
+        let arch = parse_rar5_file(&mut f, None).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(arch.entries.len(), 1);
+        assert_eq!(arch.entries[0].name, "a.txt");
+        assert_eq!(arch.entries[0].unpacked_size, 4);
+        assert_eq!(arch.entries[0].method, 0);
+    }
+}
+

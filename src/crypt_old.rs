@@ -188,13 +188,13 @@ pub fn rar15_decrypt(data: &mut [u8], password: &str) {
     let mut keys = [pass_crc as u16, (pass_crc >> 16) as u16, 0, 0];
     for &b in p {
         let tab = CRC_TABLES[0][b as usize];
-        keys[2] ^= b as u16 ^ tab as u8 as u16;
+        keys[2] ^= b as u16 ^ tab as u16;
         keys[3] = keys[3].wrapping_add((b as u16).wrapping_add((tab >> 16) as u16));
     }
     for byte in data {
         keys[0] = keys[0].wrapping_add(0x1234);
         let tab = CRC_TABLES[0][((keys[0] & 0x01fe) >> 1) as usize];
-        keys[1] ^= tab as u8 as u16;
+        keys[1] ^= tab as u16;
         keys[2] = keys[2].wrapping_sub((tab >> 16) as u16);
         keys[0] ^= keys[2];
         keys[3] = keys[3].rotate_right(1) ^ keys[1];

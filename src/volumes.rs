@@ -9,6 +9,8 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::blake2s::Blake2sp;
+use crate::crc32::crc32_update;
 use crate::headers_old::{parse_rar_old_file, OldFileEntry};
 use crate::stream::{parse_rar5_file, StreamEntry};
 
@@ -16,6 +18,43 @@ struct Segment {
     path: Arc<Path>,
     offset: u64,
     size: u64,
+    crc: Option<u32>,
+    digest: Option<[u8; 32]>,
+}
+
+// El hash de cada parte intermedia cubre los bytes comprimidos tal como
+// están en disco. El de la última parte se verifica sobre la salida completa.
+struct PackedHash {
+    crc: Option<u32>,
+    blake: Option<Blake2sp>,
+}
+
+impl PackedHash {
+    fn new(part: &Segment) -> Self {
+        Self {
+            crc: part.crc.map(|_| !0),
+            blake: part.digest.map(|_| Blake2sp::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        if let Some(crc) = &mut self.crc {
+            *crc = crc32_update(*crc, bytes);
+        }
+        if let Some(blake) = &mut self.blake {
+            blake.update(bytes);
+        }
+    }
+
+    fn finish(self, part: &Segment) -> io::Result<()> {
+        if self.crc.map(|c| !c) != part.crc || self.blake.map(Blake2sp::finalize) != part.digest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Hash incorrecto en {}", part.path.display()),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct Entry<T> {
@@ -32,11 +71,12 @@ impl<T> Deref for Entry<T> {
 }
 
 impl<T> Entry<T> {
-    pub fn copy_packed(
-        &self,
-        buf: &mut [u8],
-        mut sink: impl FnMut(&[u8]),
-    ) -> io::Result<()> {
+    pub fn copy_packed(&self, buf: &mut [u8], mut sink: impl FnMut(&mut [u8])) -> io::Result<()> {
+        if buf.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Un límite entre volúmenes puede caer a mitad de un bloque CBC.
+        let mut used = 0;
         for part in &self.segments {
             if part.size == 0 {
                 continue;
@@ -44,22 +84,37 @@ impl<T> Entry<T> {
             let mut file = File::open(&part.path)?;
             file.seek(SeekFrom::Start(part.offset))?;
             let mut remaining = part.size;
+            let mut hash = PackedHash::new(part);
             while remaining > 0 {
-                let count = remaining.min(buf.len() as u64) as usize;
-                file.read_exact(&mut buf[..count])?;
-                sink(&buf[..count]);
+                let count = remaining.min((buf.len() - used) as u64) as usize;
+                file.read_exact(&mut buf[used..used + count])?;
+                hash.update(&buf[used..used + count]);
+                used += count;
+                if used == buf.len() {
+                    sink(buf);
+                    used = 0;
+                }
                 remaining -= count as u64;
             }
+            hash.finish(part)?;
+        }
+        if used != 0 {
+            sink(&mut buf[..used]);
         }
         Ok(())
     }
 
     pub fn read_packed(&self) -> Result<Vec<u8>, String> {
-        let size = self.segments.iter().try_fold(0usize, |total, part| {
-            total.checked_add(usize::try_from(part.size).ok()?)
-        }).ok_or("Tamaño comprimido fuera de rango")?;
+        let size = self
+            .segments
+            .iter()
+            .try_fold(0usize, |total, part| {
+                total.checked_add(usize::try_from(part.size).ok()?)
+            })
+            .ok_or("Tamaño comprimido fuera de rango")?;
         let mut data = Vec::new();
-        data.try_reserve_exact(size).map_err(|err| err.to_string())?;
+        data.try_reserve_exact(size)
+            .map_err(|err| err.to_string())?;
         data.resize(size, 0);
         let mut tail = data.as_mut_slice();
         for part in &self.segments {
@@ -67,8 +122,12 @@ impl<T> Entry<T> {
             tail = rest;
             if !chunk.is_empty() {
                 let mut file = File::open(&part.path).map_err(|err| err.to_string())?;
-                file.seek(SeekFrom::Start(part.offset)).map_err(|err| err.to_string())?;
+                file.seek(SeekFrom::Start(part.offset))
+                    .map_err(|err| err.to_string())?;
                 file.read_exact(chunk).map_err(|err| err.to_string())?;
+                let mut hash = PackedHash::new(part);
+                hash.update(chunk);
+                hash.finish(part).map_err(|err| err.to_string())?;
             }
         }
         Ok(data)
@@ -77,6 +136,7 @@ impl<T> Entry<T> {
 
 trait Header {
     fn segment(&self, path: Arc<Path>) -> Segment;
+    fn packed_hash(&self) -> (Option<u32>, Option<[u8; 32]>);
     fn split_before(&self) -> bool;
     fn split_after(&self) -> bool;
     fn append(&mut self, next: Self) -> Result<(), String>;
@@ -85,19 +145,38 @@ trait Header {
 macro_rules! segment_fields {
     () => {
         fn segment(&self, path: Arc<Path>) -> Segment {
-            Segment { path, offset: self.data_offset, size: self.packed_size }
+            let (crc, digest) = self.packed_hash();
+            Segment {
+                path,
+                crc,
+                digest,
+                offset: self.data_offset,
+                size: self.packed_size,
+            }
         }
-        fn split_before(&self) -> bool { self.split_before }
-        fn split_after(&self) -> bool { self.split_after }
+        fn split_before(&self) -> bool {
+            self.split_before
+        }
+        fn split_after(&self) -> bool {
+            self.split_after
+        }
     };
 }
 
 impl Header for OldFileEntry {
+    fn packed_hash(&self) -> (Option<u32>, Option<[u8; 32]>) {
+        let present = self.split_after && self.unp_ver >= 20 && self.crc32 != u32::MAX;
+        (present.then_some(self.crc32), None)
+    }
+
     segment_fields!();
 
     fn append(&mut self, next: Self) -> Result<(), String> {
-        if self.name != next.name || self.is_dir || next.is_dir
-            || self.method != next.method || self.unp_ver != next.unp_ver
+        if self.name != next.name
+            || self.is_dir
+            || next.is_dir
+            || self.method != next.method
+            || self.unp_ver != next.unp_ver
             || self.is_encrypted != next.is_encrypted
         {
             return Err(format!("Continuación RAR3/4 inválida para '{}'", self.name));
@@ -110,11 +189,22 @@ impl Header for OldFileEntry {
 }
 
 impl Header for StreamEntry {
+    fn packed_hash(&self) -> (Option<u32>, Option<[u8; 32]>) {
+        if self.split_after {
+            (self.crc32, self.blake2sp)
+        } else {
+            (None, None)
+        }
+    }
+
     segment_fields!();
 
     fn append(&mut self, next: Self) -> Result<(), String> {
-        if self.name != next.name || self.is_dir || next.is_dir
-            || self.method != next.method || self.algo_version != next.algo_version
+        if self.name != next.name
+            || self.is_dir
+            || next.is_dir
+            || self.method != next.method
+            || self.algo_version != next.algo_version
             || self.is_encrypted != next.is_encrypted
         {
             return Err(format!("Continuación RAR5 inválida para '{}'", self.name));
@@ -133,7 +223,9 @@ impl Header for StreamEntry {
 }
 
 fn joined_size(first: u64, second: u64) -> Result<u64, String> {
-    first.checked_add(second).ok_or_else(|| "Tamaño comprimido fuera de rango".to_string())
+    first
+        .checked_add(second)
+        .ok_or_else(|| "Tamaño comprimido fuera de rango".to_string())
 }
 
 struct Volume<T> {
@@ -145,7 +237,11 @@ struct Volume<T> {
     more: Option<bool>,
 }
 
-pub fn read_old(path: &Path, first: File, password: Option<&str>) -> Result<Vec<Entry<OldFileEntry>>, String> {
+pub fn read_old(
+    path: &Path,
+    first: File,
+    password: Option<&str>,
+) -> Result<Vec<Entry<OldFileEntry>>, String> {
     read_volumes(path, first, |file| {
         let archive = parse_rar_old_file(file, password)?;
         Ok(Volume {
@@ -159,7 +255,11 @@ pub fn read_old(path: &Path, first: File, password: Option<&str>) -> Result<Vec<
     })
 }
 
-pub fn read_rar5(path: &Path, first: File, password: Option<&str>) -> Result<Vec<Entry<StreamEntry>>, String> {
+pub fn read_rar5(
+    path: &Path,
+    first: File,
+    password: Option<&str>,
+) -> Result<Vec<Entry<StreamEntry>>, String> {
     read_volumes(path, first, |file| {
         let archive = parse_rar5_file(file, password)?;
         Ok(Volume {
@@ -183,8 +283,27 @@ fn read_volumes<T: Header>(
     let mut pending: Option<Entry<T>> = None;
     let mut first_encrypted = None;
     let mut index = 0u64;
+    let mut requested = None;
     loop {
         let volume = parse(&mut file).map_err(|err| format!("{}: {err}", path.display()))?;
+        if index == 0 && requested.is_none() {
+            if let Some(number) = volume.number.filter(|&n| n > 0) {
+                let first =
+                    first_name(&path, number).ok_or("No se identifica el primer volumen")?;
+                requested = Some((number, path.clone()));
+                file = File::open(&first).map_err(|err| format!("{}: {err}", first.display()))?;
+                path = Arc::from(first);
+                continue;
+            }
+        }
+        if let Some((number, original)) = &requested {
+            if index == *number {
+                if path != *original {
+                    return Err("Nombre de volumen incoherente".into());
+                }
+                requested = None;
+            }
+        }
         if index > 0 && !volume.is_volume
             || volume.number.is_some_and(|number| number != index)
             || first_encrypted.is_some_and(|encrypted| encrypted != volume.encrypted)
@@ -201,7 +320,10 @@ fn read_volumes<T: Header>(
                     entry.segments.push(segment);
                     entry
                 }
-                None if !header.split_before() => Entry { header, segments: vec![segment] },
+                None if !header.split_before() => Entry {
+                    header,
+                    segments: vec![segment],
+                },
                 _ => return Err(format!("Falta una parte del archivo en {}", path.display())),
             };
             if entry.header.split_after() {
@@ -212,6 +334,9 @@ fn read_volumes<T: Header>(
         }
 
         let required = pending.is_some() || volume.more == Some(true);
+        if !required && requested.is_some() {
+            return Err("La serie termina antes del volumen solicitado".into());
+        }
         if !required && (volume.more.is_some() || !volume.is_volume) {
             return Ok(entries);
         }
@@ -219,16 +344,35 @@ fn read_volumes<T: Header>(
             if !required {
                 return Ok(entries);
             }
-            return Err(format!("No se puede determinar el siguiente volumen de {}", path.display()));
+            return Err(format!(
+                "No se puede determinar el siguiente volumen de {}",
+                path.display()
+            ));
         };
         file = match File::open(&next) {
             Ok(file) => file,
             Err(err) if !required && err.kind() == io::ErrorKind::NotFound => return Ok(entries),
-            Err(err) => return Err(format!("No se pudo abrir el volumen {}: {err}", next.display())),
+            Err(err) => {
+                return Err(format!(
+                    "No se pudo abrir el volumen {}: {err}",
+                    next.display()
+                ))
+            }
         };
         path = Arc::from(next);
         index += 1;
     }
+}
+
+// RAR5 numera internamente desde cero. Conserva el ancho de .partNN.rar.
+fn first_name(path: &Path, index: u64) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &stem[prefix.len()..];
+    let first = digits.parse::<u64>().ok()?.checked_sub(index)?;
+    let width = digits.len();
+    Some(path.with_file_name(format!("{prefix}{first:0width$}.{extension}")))
 }
 
 fn next_name(path: &Path, numbered: bool) -> Option<PathBuf> {
@@ -240,7 +384,11 @@ fn next_name(path: &Path, numbered: bool) -> Option<PathBuf> {
         if let Ok(number) = digits.parse::<u64>() {
             let next = number.checked_add(1)?;
             return Some(path.with_file_name(format!(
-                "{}{:0width$}.{}", &stem[..first_digit], next, ext, width = digits.len()
+                "{}{:0width$}.{}",
+                &stem[..first_digit],
+                next,
+                ext,
+                width = digits.len()
             )));
         }
     }

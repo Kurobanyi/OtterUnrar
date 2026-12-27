@@ -1,12 +1,12 @@
 # unrar-rs
 
-Port progresivo en **Rust puro** (0 dependencias externas, 0 bloques `unsafe`) del descompresor **UnRAR 7.2.4**.
+Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust seguro. Por defecto, la opción `accelerated` usa RustCrypto (`aes`, `cbc`, `sha2`) y `crc32fast`. Para compilar las implementaciones portables sin dependencias externas, usa `cargo build --release --no-default-features`.
 
 > **Aviso de licencia (UnRAR `license.txt`, párrafo 2):**
 > UnRAR source code may be used in any software to handle RAR archives without limitations free of charge, but cannot be used to develop RAR (WinRAR) compatible archiver and to re-create RAR compression algorithm, which is proprietary.
 > Este repositorio implementa **únicamente lectura, verificación y descompresión** (no incluye ni recrea compresión RAR).
 
-## Estado actual (`v0.6.0`, `7,050` líneas de Rust)
+## Estado actual
 
 - **RAR 5.0 / 7.0 (`src/headers5.rs`, `src/stream.rs`, `src/unpack50/`):** parser en streaming y en memoria, cabeceras cifradas (`-hp` / `HEAD5_CRYPT`), Huffman canónico, LZ, archivos sólidos y filtros `E8`, `E8E9`, `ARM` y `DELTA`.
 - **RAR 1.5–4.x (`src/headers_old.rs`, `src/unpack15.rs`, `src/unpack20.rs`, `src/unpack30.rs`, `src/ppmd.rs`):** parser en streaming con CRC16 y `LHD_LARGE`, descompresor **RAR 1.5 (`v15`)**, descompresor **RAR 2.x (`v20`/`v26`)** con predictor de audio multicanal, descompresor **RAR 3.0 (`v29`)** con LZ, PPMd y filtros estándar `E8`, `E8E9`, `Itanium`, `Delta`, `RGB` y `Audio`. Implementación de PPMd (`coder`, `suballoc`, `model` con heap `Vec<u8>` y `UNIT_SIZE = 12`).
@@ -18,8 +18,9 @@ Port progresivo en **Rust puro** (0 dependencias externas, 0 bloques `unsafe`) d
 ## Compatibilidad
 
 - Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `unrar-rs x ejemplo.part01.rar`.
-- UnRAR 7.2.4 reconoce seis filtros RarVM estándar. Esta implementación devuelve un error si encuentra otro programa RarVM.
-- El descifrado RAR 1.3 está disponible para entradas almacenadas con cabeceras del formato RAR 1.5–4.x. La descompresión v13 y las cabeceras RAR anteriores a la firma RAR 1.5 siguen fuera del alcance actual.
+- El lector de cabeceras antiguas reconoce la firma RAR 1.4, comprueba la suma rotativa de 16 bits y utiliza el descompresor RAR 1.5 para v13. Los nombres OEM se interpretan como UTF-8 con sustitución.
+- RAR3 incluye seis filtros estándar y un intérprete experimental de bytecode histórico. Cada entrada tiene un límite de 25 millones de instrucciones. Se rechazan programas truncados o con checksum incorrecto.
+- Los datos almacenados con AES se procesan por bloques de 256 KiB, incluso cuando un volumen termina a mitad de un bloque AES. La descompresión de entradas comprimidas todavía requiere reunir los datos comprimidos en memoria.
 
 ## Uso
 
@@ -34,7 +35,25 @@ cargo build --release
 ./target/release/unrar-rs bench 256
 ```
 
-## Benchmarks medidos vs UnRAR 7.2.4 C++
+## Comparación de archivos reales
+
+`bench/compare.py` requiere Linux y Python 3.11 o posterior. Compara el SHA-256 de la salida de `p` con el de UnRAR. Mide por separado la mediana de cinco ejecuciones de `t` y el pico de memoria residente mediante `VmHWM` en otra ejecución. Para archivos cifrados, lee `RAR_BENCH_PASSWORD` y la pasa a ambas CLI mediante `-p`. Usa solo contraseñas de prueba. Repite `--binary` para comparar varias compilaciones.
+
+```bash
+python3 bench/compare.py --reference unrar --binary target/release/unrar-rs testdata/rar5_multiblock.rar
+```
+
+Mediciones en Linux x86-64 con AES, SHA y PCLMUL, compilación `release` predeterminada y UnRAR 7.30. Cada caso produce 128 MiB. Los casos almacenados contienen datos pseudoaleatorios y los comprimidos repiten bloques de 2 KiB. Los volúmenes son de 32 MiB. Los tiempos incluyen la verificación y excluyen la escritura de archivos.
+
+| RAR5 | Rust | UnRAR | RSS Rust | RSS UnRAR |
+| --- | ---: | ---: | ---: | ---: |
+| Almacenado | 18,22 ms | 42,00 ms | 1,8 MiB | 6,7 MiB |
+| Comprimido | 25,68 ms | 78,58 ms | 37,9 MiB | 39,2 MiB |
+| Almacenado en volúmenes | 24,03 ms | 69,63 ms | 1,9 MiB | 6,8 MiB |
+| Comprimido con cabeceras cifradas | 34,87 ms | 135,83 ms | 37,9 MiB | 39,2 MiB |
+| Almacenado con cifrado en volúmenes | 57,29 ms | 153,98 ms | 1,8 MiB | 6,8 MiB |
+
+## Benchmarks históricos medidos vs UnRAR 7.2.4 C++
 
 **256 MB en memoria (hashes idénticos):**
 | Prueba | C++ `-O3` (escalar) | Rust `release` LTO | Relación |

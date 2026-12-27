@@ -6,6 +6,7 @@
 // Implementación FIPS 180-4 de SHA-256, HMAC-SHA-256 y PBKDF2-HMAC-SHA-256
 // (equivalente a `sha256.cpp` y derivación de clave de `crypt5.cpp`).
 
+#[cfg(not(feature = "accelerated"))]
 const K: [u32; 64] = [
     0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
     0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
@@ -46,6 +47,12 @@ impl Sha256 {
         }
     }
 
+    #[cfg(feature = "accelerated")]
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        sha2::compress256(h, std::slice::from_ref(block.into()));
+    }
+
+    #[cfg(not(feature = "accelerated"))]
     fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
@@ -147,6 +154,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 #[allow(dead_code)]
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let (inner, outer) = hmac_states(key);
+    hmac_from_states(&inner, &outer, msg)
+}
+
+fn hmac_states(key: &[u8]) -> (Sha256, Sha256) {
     let mut k_pad = [0u8; 64];
     if key.len() > 64 {
         let hashed = sha256(key);
@@ -162,12 +174,18 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(&ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
+
 
     let mut outer = Sha256::new();
     outer.update(&opad);
-    outer.update(&inner_hash);
+    (inner, outer)
+}
+
+fn hmac_from_states(inner: &Sha256, outer: &Sha256, msg: &[u8]) -> [u8; 32] {
+    let mut inner = inner.clone();
+    inner.update(msg);
+    let mut outer = outer.clone();
+    outer.update(&inner.finalize());
     outer.finalize()
 }
 
@@ -179,12 +197,14 @@ pub fn pbkdf2_rar5(password: &[u8], salt: &[u8; 16], lg2_count: u8) -> ([u8; 32]
     first.extend_from_slice(salt);
     first.extend_from_slice(&1u32.to_be_bytes());
 
-    let mut u = hmac_sha256(password, &first);
+    let (inner, outer) = hmac_states(password);
+    let hmac = |msg: &[u8]| hmac_from_states(&inner, &outer, msg);
+    let mut u = hmac(&first);
     let mut acc = u;
     let mut key = [0u8; 32];
 
     for i in 1..iterations {
-        u = hmac_sha256(password, &u);
+        u = hmac(&u);
         for j in 0..32 {
             acc[j] ^= u[j];
         }
@@ -196,14 +216,14 @@ pub fn pbkdf2_rar5(password: &[u8], salt: &[u8; 16], lg2_count: u8) -> ([u8; 32]
         key = acc;
     }
     for _ in 0..16 {
-        u = hmac_sha256(password, &u);
+        u = hmac(&u);
         for j in 0..32 {
             acc[j] ^= u[j];
         }
     }
     let hash_key = acc;
     for _ in 0..16 {
-        u = hmac_sha256(password, &u);
+        u = hmac(&u);
         for j in 0..32 {
             acc[j] ^= u[j];
         }

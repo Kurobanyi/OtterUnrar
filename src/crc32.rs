@@ -44,6 +44,12 @@ pub static CRC_TABLES: [[u32; 256]; 16] = build_crc_tables();
 /// Procesa bloques de 16 bytes con 4 lecturas `u32` (sin divisiones ni bounds checks extra).
 #[inline]
 pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    #[cfg(feature = "accelerated")]
+    if data.len() >= 128 {
+        let mut hasher = crc32fast::Hasher::new_with_initial(!crc);
+        hasher.update(data);
+        return !hasher.finalize();
+    }
     let t = &CRC_TABLES;
     let t0 = &t[0];
     let t1 = &t[1];

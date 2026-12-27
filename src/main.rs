@@ -31,7 +31,7 @@ use aes::{Aes128, Aes256};
 use blake2s::Blake2sp;
 use crc32::crc32_update;
 use headers5::{RAR4_SIGNATURE, RAR5_SIGNATURE};
-use headers_old::OldFileEntry;
+use headers_old::{OldFileEntry, RAR14_SIGNATURE};
 use sha256::{hmac_sha256, pbkdf2_rar5};
 use stream::StreamEntry;
 use unpack15::Unpacker15;
@@ -40,7 +40,7 @@ use unpack30::Unpacker30;
 use unpack50::Unpacker50;
 use volumes::Entry;
 
-const STREAM_BUF_SIZE: usize = 4 * 1024 * 1024;
+const STREAM_BUF_SIZE: usize = 256 * 1024;
 
 fn safe_join(base: &Path, entry_name: &str) -> Option<PathBuf> {
     let mut out = base.to_path_buf();
@@ -62,6 +62,32 @@ fn convert_crc_to_mac(crc: u32, hash_key: &[u8; 32]) -> u32 {
         out ^= (b as u32) << ((i & 3) * 8);
     }
     out
+}
+
+fn copy_aes_stored<T>(
+    entry: &Entry<T>,
+    buf: &mut [u8],
+    mut iv: [u8; 16],
+    mut remaining: u64,
+    decrypt: impl Fn(&[u8; 16], &mut [u8]),
+    mut sink: impl FnMut(&[u8]),
+) -> Result<(), String> {
+    // El llamador valida la longitud cifrada. Cada fragmento conserva
+    // el último bloque cifrado para encadenar el siguiente.
+    entry
+        .copy_packed(buf, |chunk| {
+            let next_iv = chunk[chunk.len() - 16..].try_into().unwrap();
+            decrypt(&iv, chunk);
+            iv = next_iv;
+            let count = remaining.min(chunk.len() as u64) as usize;
+            sink(&chunk[..count]);
+            remaining -= count as u64;
+        })
+        .map_err(|err| err.to_string())?;
+    if remaining != 0 {
+        return Err("Datos AES truncados".to_string());
+    }
+    Ok(())
 }
 
 fn process_rar5_entry(
@@ -107,15 +133,22 @@ fn process_rar5_entry(
         if crypt.use_hash_mac {
             hash_key_for_mac = Some(hash_key);
         }
-        let mut data = entry.read_packed()?;
-        if data.len() % 16 != 0 {
+        if entry.packed_size % 16 != 0 {
             return Err("Tamaño cifrado RAR5 inválido".to_string());
         }
-        Aes256::new(&key).decrypt_cbc(&crypt.iv, &mut data);
+        let aes = Aes256::new(&key);
         if entry.method == 0 {
-            let n = (entry.unpacked_size as usize).min(data.len());
-            sink(&data[..n]);
+            copy_aes_stored(
+                entry,
+                stream_buf,
+                crypt.iv,
+                entry.unpacked_size,
+                |iv, chunk| aes.decrypt_cbc(iv, chunk),
+                &mut sink,
+            )?;
         } else {
+            let mut data = entry.read_packed()?;
+            aes.decrypt_cbc(&crypt.iv, &mut data);
             if unpacker.is_none() {
                 *unpacker = Some(Unpacker50::new(entry.dict_size));
             }
@@ -130,7 +163,8 @@ fn process_rar5_entry(
             .map_err(|e| e.to_string())?;
         }
     } else if entry.method == 0 {
-        entry.copy_packed(stream_buf, &mut sink)
+        entry
+            .copy_packed(stream_buf, |chunk| sink(chunk))
             .map_err(|e| e.to_string())?;
     } else {
         let packed = entry.read_packed()?;
@@ -159,6 +193,46 @@ fn process_rar5_entry(
     Ok((written, final_crc, final_blake))
 }
 
+// Las referencias apuntan hacia atrás en el archivo. Se reproduce el grupo
+// sólido en un diccionario independiente, sin abrir rutas de destino.
+fn copy_source<'a>(
+    previous: &'a [Entry<StreamEntry>],
+    target: &str,
+    size: u64,
+    password: Option<&str>,
+    buf: &mut [u8],
+    unpacker: &mut Option<Unpacker50>,
+) -> Result<&'a Entry<StreamEntry>, String> {
+    let mut end = previous.len();
+    let mut name = target;
+    let index = loop {
+        let index = previous[..end]
+            .iter()
+            .rposition(|e| e.name == name && !e.versioned)
+            .ok_or_else(|| format!("Referencia no encontrada: {name}"))?;
+        let source = &previous[index];
+        if source.is_dir || source.unpacked_size != size {
+            return Err("Referencia de archivo incompatible".into());
+        }
+        if let Some(next) = &source.copy_of {
+            end = index;
+            name = next;
+        } else {
+            break index;
+        }
+    };
+    let mut start = index;
+    while start > 0 && previous[start].is_solid {
+        start -= 1;
+    }
+    for item in &previous[start..index] {
+        if !item.is_dir && item.copy_of.is_none() {
+            process_rar5_entry(item, password, unpacker, buf, |_| {})?;
+        }
+    }
+    Ok(&previous[index])
+}
+
 fn process_old_entry(
     entry: &Entry<OldFileEntry>,
     password: Option<&str>,
@@ -169,47 +243,69 @@ fn process_old_entry(
     mut out_cb: impl FnMut(&[u8]),
 ) -> Result<(u64, u32), String> {
     let mut crc = 0xFFFF_FFFFu32;
+    let mut checksum = 0u16;
     let mut written = 0u64;
     let mut sink = |chunk: &[u8]| {
-        crc = crc32_update(crc, chunk);
+        if entry.old_checksum {
+            for &byte in chunk {
+                checksum = checksum.wrapping_add(u16::from(byte)).rotate_left(1);
+            }
+        } else {
+            crc = crc32_update(crc, chunk);
+        }
         written += chunk.len() as u64;
         out_cb(chunk);
     };
 
-    // Archivos cifrados RAR3/4: siempre hay que leer todo el bloque cifrado
-    // a memoria, descifrarlo con AES-128-CBC (clave derivada de la
-    // contraseña + salt de 8 bytes) y recién entonces entregarlo, igual
-    // cifrado o no, al descompresor que corresponda según `unp_ver`.
     let plain: Option<Vec<u8>> = if entry.is_encrypted {
         let Some(pwd) = password else {
             return Err("archivo cifrado: pase -p<contraseña>".to_string());
         };
+        let aes = if entry.unp_ver >= 29 {
+            let salt = entry.salt.ok_or("Falta salt de archivo RAR3/4")?;
+            if entry.packed_size % 16 != 0 {
+                return Err("Tamaño cifrado RAR3/4 inválido".to_string());
+            }
+            let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
+            let cipher = Aes128::new(&key);
+            if entry.method == 0 {
+                copy_aes_stored(
+                    entry,
+                    stream_buf,
+                    iv,
+                    entry.unpacked_size,
+                    |iv, chunk| cipher.decrypt_cbc(iv, chunk),
+                    &mut sink,
+                )?;
+                return Ok((written, !crc));
+            }
+            Some((cipher, iv))
+        } else {
+            None
+        };
         let mut data = entry.read_packed()?;
         match entry.unp_ver {
-            13 => crypt_old::rar13_decrypt(&mut data, pwd),
+            10 | 13 => crypt_old::rar13_decrypt(&mut data, pwd),
             15 => crypt_old::rar15_decrypt(&mut data, pwd),
             20 | 26 => crypt_old::rar20_decrypt(&mut data, pwd)?,
             29..=u8::MAX => {
-                let Some(salt) = entry.salt else {
-                    return Err("archivo RAR3/4 cifrado sin salt en cabecera".to_string());
-                };
-                if entry.packed_size % 16 != 0 {
-                    return Err("tamaño comprimido cifrado no es múltiplo de 16 bytes".to_string());
-                }
-                let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
-                Aes128::new(&key).decrypt_cbc(&iv, &mut data);
+                let (cipher, iv) = aes.unwrap();
+                cipher.decrypt_cbc(&iv, &mut data);
             }
             version => return Err(format!("cifrado RAR v{version} aún no soportado")),
         }
         Some(data)
-    } else { None };
+    } else {
+        None
+    };
 
     if entry.method == 0 {
         if let Some(data) = &plain {
             let n = (entry.unpacked_size as usize).min(data.len());
             sink(&data[..n]);
         } else {
-            entry.copy_packed(stream_buf, &mut sink)
+            entry
+                .copy_packed(stream_buf, |chunk| sink(chunk))
                 .map_err(|e| e.to_string())?;
         }
     } else if entry.unp_ver == 29 {
@@ -234,7 +330,7 @@ fn process_old_entry(
         let u = unpacker20.as_mut().unwrap();
         u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
             .map_err(|e| e.to_string())?;
-    } else if entry.unp_ver == 15 {
+    } else if matches!(entry.unp_ver, 10 | 13 | 15) {
         let packed = match plain {
             Some(data) => data,
             None => entry.read_packed()?,
@@ -252,7 +348,14 @@ fn process_old_entry(
         ));
     }
 
-    Ok((written, crc ^ 0xFFFF_FFFF))
+    Ok((
+        written,
+        if entry.old_checksum {
+            checksum.into()
+        } else {
+            !crc
+        },
+    ))
 }
 
 fn detect_format(file: &mut File) -> Result<u8, String> {
@@ -261,7 +364,7 @@ fn detect_format(file: &mut File) -> Result<u8, String> {
     let n = file.read(&mut sig).map_err(|e| e.to_string())?;
     if n >= 8 && sig == RAR5_SIGNATURE {
         Ok(5)
-    } else if n >= 7 && sig[..7] == RAR4_SIGNATURE {
+    } else if n >= 7 && (sig[..7] == RAR4_SIGNATURE || sig[..4] == RAR14_SIGNATURE) {
         Ok(4)
     } else {
         Err("El archivo no tiene firma RAR 5.0/7.0 ni RAR 1.5-4.x".to_string())
@@ -272,11 +375,15 @@ fn print_usage() {
     eprintln!("unrar-rs 0.5.0 — Port progresivo a Rust puro de UnRAR 7.2.4");
     eprintln!("Uso:");
     eprintln!("  unrar-rs l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
-    eprintln!("  unrar-rs t [-p<pass>] <archivo.rar>          Verificar CRC32/BLAKE2sp y descompresión");
+    eprintln!(
+        "  unrar-rs t [-p<pass>] <archivo.rar>          Verificar CRC32/BLAKE2sp y descompresión"
+    );
     eprintln!("  unrar-rs x [-p<pass>] <archivo.rar> [dir/]   Extraer conservando rutas");
     eprintln!("  unrar-rs e [-p<pass>] <archivo.rar> [dir/]   Extraer sin rutas");
     eprintln!("  unrar-rs p [-p<pass>] <archivo.rar>          Volcar archivos a stdout");
-    eprintln!("  unrar-rs bench [MB]                          Benchmark CRC32 y BLAKE2sp (1 vs 4 hilos)");
+    eprintln!(
+        "  unrar-rs bench [MB]                          Benchmark CRC32 y BLAKE2sp (1 vs 4 hilos)"
+    );
 }
 
 fn run_bench(mb: usize) {
@@ -438,13 +545,26 @@ fn main() {
                 let mut unpacker30 = None;
                 let mut failed = 0usize;
                 for e in &archive {
+                    if e.versioned {
+                        if let Err(err) = process_old_entry(
+                            e,
+                            pwd_ref,
+                            &mut unpacker15,
+                            &mut unpacker20,
+                            &mut unpacker30,
+                            &mut stream_buf,
+                            |_| {},
+                        ) {
+                            eprintln!("ERROR   {} ({err})", e.name);
+                            failed += 1;
+                        }
+                        continue;
+                    }
                     let target = if cmd == "x" {
                         safe_join(&dest, &e.name)
                     } else {
                         let normalized = e.name.replace('\\', "/");
-                        Path::new(&normalized)
-                            .file_name()
-                            .map(|n| dest.join(n))
+                        Path::new(&normalized).file_name().map(|n| dest.join(n))
                     };
                     let Some(target_path) = target else {
                         failed += 1;
@@ -481,7 +601,9 @@ fn main() {
                             }
                         },
                     );
-                    let _ = out.flush();
+                    if let Err(err) = out.flush() {
+                        werr = Some(err);
+                    }
                     match (res, werr) {
                         (Ok((written, actual_crc)), None)
                             if actual_crc == e.crc32 && written == e.unpacked_size => {}
@@ -510,7 +632,8 @@ fn main() {
                     if e.is_dir {
                         continue;
                     }
-                    let _ = process_old_entry(
+                    let mut write_error = None;
+                    let result = process_old_entry(
                         e,
                         pwd_ref,
                         &mut unpacker15,
@@ -518,11 +641,28 @@ fn main() {
                         &mut unpacker30,
                         &mut stream_buf,
                         |chunk| {
-                            let _ = handle.write_all(chunk);
+                            if !e.versioned && write_error.is_none() {
+                                write_error = handle.write_all(chunk).err();
+                            }
                         },
                     );
+                    let valid = matches!(result, Ok((size, actual)) if size == e.unpacked_size && actual == e.crc32);
+                    if !valid || write_error.is_some() {
+                        eprintln!(
+                            "ERROR   {} ({})",
+                            e.name,
+                            result
+                                .err()
+                                .or_else(|| write_error.map(|err| err.to_string()))
+                                .unwrap_or_else(|| "CRC o tamaño incorrecto".into())
+                        );
+                        std::process::exit(4);
+                    }
                 }
-                let _ = handle.flush();
+                if let Err(err) = handle.flush() {
+                    eprintln!("Error de escritura: {err}");
+                    std::process::exit(4);
+                }
             }
             _ => {
                 print_usage();
@@ -562,17 +702,21 @@ fn main() {
         "t" => {
             let mut unpacker = None;
             let mut failed = 0usize;
+            let mut verified = std::collections::HashMap::new();
             for e in &archive {
                 if e.is_dir {
                     continue;
                 }
-                match process_rar5_entry(
-                    e,
-                    pwd_ref,
-                    &mut unpacker,
-                    &mut stream_buf,
-                    |_| {},
-                ) {
+                if let Some(name) = &e.copy_of {
+                    if verified.get(name) != Some(&e.unpacked_size) {
+                        failed += 1;
+                        println!("ERROR   {} (referencia inválida)", e.name);
+                    } else {
+                        verified.insert(e.name.clone(), e.unpacked_size);
+                    }
+                    continue;
+                }
+                match process_rar5_entry(e, pwd_ref, &mut unpacker, &mut stream_buf, |_| {}) {
                     Ok((written, actual_crc, actual_blake)) => {
                         let crc_ok = e.crc32.map(|c| c == actual_crc).unwrap_or(true);
                         let blake_ok = match (e.blake2sp, actual_blake) {
@@ -580,6 +724,7 @@ fn main() {
                             _ => true,
                         };
                         if crc_ok && blake_ok && written == e.unpacked_size {
+                            verified.insert(e.name.clone(), written);
                             println!("OK      {}", e.name);
                         } else {
                             failed += 1;
@@ -608,14 +753,21 @@ fn main() {
             }
             let mut unpacker = None;
             let mut failed = 0usize;
-            for e in &archive {
+            for (index, e) in archive.iter().enumerate() {
+                if e.versioned {
+                    if let Err(err) =
+                        process_rar5_entry(e, pwd_ref, &mut unpacker, &mut stream_buf, |_| {})
+                    {
+                        eprintln!("ERROR   {} ({err})", e.name);
+                        failed += 1;
+                    }
+                    continue;
+                }
                 let target = if cmd == "x" {
                     safe_join(&dest, &e.name)
                 } else {
                     let normalized = e.name.replace('\\', "/");
-                    Path::new(&normalized)
-                        .file_name()
-                        .map(|n| dest.join(n))
+                    Path::new(&normalized).file_name().map(|n| dest.join(n))
                 };
                 let Some(target_path) = target else {
                     eprintln!("OMITIDO (ruta insegura): {}", e.name);
@@ -629,6 +781,26 @@ fn main() {
                 if let Some(parent) = target_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
+                let mut replay = None;
+                let (source, decoder) = if let Some(name) = &e.copy_of {
+                    match copy_source(
+                        &archive[..index],
+                        name,
+                        e.unpacked_size,
+                        pwd_ref,
+                        &mut stream_buf,
+                        &mut replay,
+                    ) {
+                        Ok(source) => (source, &mut replay),
+                        Err(err) => {
+                            eprintln!("ERROR   {} ({err})", e.name);
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    (e, &mut unpacker)
+                };
                 let mut out = match File::create(&target_path) {
                     Ok(f) => io::BufWriter::with_capacity(1024 * 1024, f),
                     Err(err) => {
@@ -638,24 +810,20 @@ fn main() {
                     }
                 };
                 let mut write_err = None;
-                let res = process_rar5_entry(
-                    e,
-                    pwd_ref,
-                    &mut unpacker,
-                    &mut stream_buf,
-                    |chunk| {
-                        if write_err.is_none() {
-                            if let Err(err) = out.write_all(chunk) {
-                                write_err = Some(err);
-                            }
+                let res = process_rar5_entry(source, pwd_ref, decoder, &mut stream_buf, |chunk| {
+                    if write_err.is_none() {
+                        if let Err(err) = out.write_all(chunk) {
+                            write_err = Some(err);
                         }
-                    },
-                );
-                let _ = out.flush();
+                    }
+                });
+                if let Err(err) = out.flush() {
+                    write_err = Some(err);
+                }
                 match (res, write_err) {
                     (Ok((written, actual_crc, actual_blake)), None) => {
-                        let crc_ok = e.crc32.map(|c| c == actual_crc).unwrap_or(true);
-                        let blake_ok = match (e.blake2sp, actual_blake) {
+                        let crc_ok = source.crc32.map(|c| c == actual_crc).unwrap_or(true);
+                        let blake_ok = match (source.blake2sp, actual_blake) {
                             (Some(exp), Some(act)) => exp == act,
                             _ => true,
                         };
@@ -687,17 +855,33 @@ fn main() {
                 if e.is_dir {
                     continue;
                 }
-                let _ = process_rar5_entry(
-                    e,
-                    pwd_ref,
-                    &mut unpacker,
-                    &mut stream_buf,
-                    |chunk| {
-                        let _ = handle.write_all(chunk);
-                    },
-                );
+                if e.copy_of.is_some() {
+                    continue;
+                }
+                let mut write_error = None;
+                let result =
+                    process_rar5_entry(e, pwd_ref, &mut unpacker, &mut stream_buf, |chunk| {
+                        if !e.versioned && write_error.is_none() {
+                            write_error = handle.write_all(chunk).err();
+                        }
+                    });
+                let valid = matches!(result, Ok((size, actual, hash)) if size == e.unpacked_size && !(e.crc32.is_some_and(|expected| expected != actual) || e.blake2sp.is_some_and(|expected| Some(expected) != hash)));
+                if !valid || write_error.is_some() {
+                    eprintln!(
+                        "ERROR   {} ({})",
+                        e.name,
+                        result
+                            .err()
+                            .or_else(|| write_error.map(|err| err.to_string()))
+                            .unwrap_or_else(|| "CRC o tamaño incorrecto".into())
+                    );
+                    std::process::exit(4);
+                }
             }
-            let _ = handle.flush();
+            if let Err(err) = handle.flush() {
+                eprintln!("Error de escritura: {err}");
+                std::process::exit(4);
+            }
         }
         _ => {
             print_usage();

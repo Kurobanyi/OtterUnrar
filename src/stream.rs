@@ -34,6 +34,8 @@ pub struct StreamEntry {
     pub is_solid: bool,
     pub is_encrypted: bool,
     pub crypt: Option<Crypt5Params>,
+    pub versioned: bool,
+    pub copy_of: Option<String>,
     pub split_before: bool,
     pub split_after: bool,
     #[allow(dead_code)]
@@ -235,6 +237,9 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                     return Err("HEAD5_CRYPT truncado".to_string());
                 }
                 let lg2_count = header_buf[hpos];
+                if lg2_count > 24 {
+                    return Err("Coste KDF RAR5 fuera de rango".into());
+                }
                 hpos += 1;
                 let mut salt = [0u8; 16];
                 salt.copy_from_slice(&header_buf[hpos..hpos + 16]);
@@ -311,20 +316,43 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                     decode_dict_size(comp_info);
 
                 let mut is_encrypted = false;
+                let mut versioned = false;
+                let mut copy_of = None;
                 let mut crypt_params: Option<Crypt5Params> = None;
                 let mut blake2sp_hash = None;
-                let extra_end = (hpos + extra_size).min(header_buf.len());
+                let extra_end = hpos.checked_add(extra_size).filter(|&n| n <= header_buf.len())
+                    .ok_or("Área extra RAR5 truncada")?;
                 while hpos < extra_end {
                     let rec_size = match read_vint(&header_buf, &mut hpos) {
                         Some(v) => v as usize,
                         None => break,
                     };
-                    let rec_end = (hpos + rec_size).min(extra_end);
+                    let rec_end = hpos.checked_add(rec_size).filter(|&n| n <= extra_end && n > hpos)
+                        .ok_or("Registro extra RAR5 inválido")?;
                     let rec_type = match read_vint(&header_buf, &mut hpos) {
                         Some(v) => v,
                         None => break,
                     };
                     match rec_type {
+                        4 => {
+                            let record = &header_buf[..rec_end];
+                            read_vint(record, &mut hpos).ok_or("Versión RAR5 truncada")?;
+                            versioned = read_vint(record, &mut hpos).ok_or("Versión RAR5 truncada")? != 0;
+                        }
+                        5 => {
+                            let record = &header_buf[..rec_end];
+                            let kind = read_vint(record, &mut hpos).ok_or("Redirección RAR5 truncada")?;
+                            if kind == 5 {
+                                read_vint(record, &mut hpos).ok_or("Referencia RAR5 truncada")?;
+                                let len = read_vint(record, &mut hpos).ok_or("Falta nombre RAR5")?;
+                                let len = usize::try_from(len).map_err(|_| "Nombre demasiado largo")?;
+                                if len == 0 || len > rec_end.saturating_sub(hpos) {
+                                    return Err("Referencia RAR5 inválida".into());
+                                }
+                                copy_of = Some(std::str::from_utf8(&record[hpos..hpos + len])
+                                    .map_err(|_| "Referencia RAR5 no UTF-8")?.to_owned());
+                            }
+                        }
                         FHEXTRA_CRYPT => {
                             is_encrypted = true;
                             if let (Some(_ver), Some(cflags)) =
@@ -332,6 +360,9 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                             {
                                 if hpos + 1 + 16 + 16 <= rec_end {
                                     let lg2_count = header_buf[hpos];
+                                    if lg2_count > 24 {
+                                        return Err("Coste KDF RAR5 fuera de rango".into());
+                                    }
                                     hpos += 1;
                                     let mut salt = [0u8; 16];
                                     salt.copy_from_slice(&header_buf[hpos..hpos + 16]);
@@ -376,6 +407,8 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                     is_solid: entry_solid,
                     is_encrypted,
                     crypt: crypt_params,
+                    versioned,
+                    copy_of,
                     split_before: (head_flags & HFL_SPLITBEFORE) != 0,
                     split_after: (head_flags & HFL_SPLITAFTER) != 0,
                     algo_version,

@@ -9,9 +9,11 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::aes::Aes128;
-use crate::crc32::crc32;
+use crate::crc32::{crc32, crc32_update};
 use crate::crypt_old::rar3_derive_key_iv;
 use crate::headers5::RAR4_SIGNATURE;
+
+pub const RAR14_SIGNATURE: [u8; 4] = *b"RE~^";
 
 pub const HEAD3_MAIN: u8 = 0x73;
 pub const HEAD3_FILE: u8 = 0x74;
@@ -47,6 +49,8 @@ pub struct OldFileEntry {
     pub unpacked_size: u64,
     pub packed_size: u64,
     pub crc32: u32,
+    pub old_checksum: bool,
+    pub versioned: bool,
     pub data_offset: u64,
     /// Salt de 8 bytes (presente si `LHD_SALT`), necesario junto con la
     /// contraseña para derivar la clave AES-128 de archivos cifrados.
@@ -84,7 +88,11 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
 
     let mut sig = [0u8; 7];
-    if read_exact_or_eof(file, &mut sig).map_err(|e| e.to_string())? < 7 || sig != RAR4_SIGNATURE {
+    let n = read_exact_or_eof(file, &mut sig).map_err(|e| e.to_string())?;
+    if n == 7 && sig[..4] == RAR14_SIGNATURE {
+        return parse_rar14(file, &sig, file_len).map_err(|err| err.to_string());
+    }
+    if n < 7 || sig != RAR4_SIGNATURE {
         return Err("El archivo no tiene firma RAR 1.5-4.x".to_string());
     }
 
@@ -158,7 +166,23 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
         let head_type = short_hdr[2];
         let head_flags = u16::from_le_bytes([short_hdr[3], short_hdr[4]]);
         // En RAR 1.5-4.x el CRC de cabecera son los 16 bits bajos de CRC32(&hdr[2..]).
-        let calc_crc = (crc32(&hdr[2..]) & 0xFFFF) as u16;
+        let mut calc_crc = crc32(&hdr[2..]) as u16;
+        // Los subbloques antiguos incluyen los datos en el CRC de cabecera.
+        if head_type == 0x77 && hdr.len() >= 11 && calc_crc != head_crc {
+            let mut left = u32::from_le_bytes(hdr[7..11].try_into().unwrap()) as u64;
+            if left > file_len - head_end {
+                return Err("Subbloque RAR truncado".into());
+            }
+            let mut crc = crc32_update(!0, &hdr[2..]);
+            let mut buf = [0; 8192];
+            while left != 0 {
+                let count = left.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..count]).map_err(|err| err.to_string())?;
+                crc = crc32_update(crc, &buf[..count]);
+                left -= count as u64;
+            }
+            calc_crc = !crc as u16;
+        }
         if calc_crc != head_crc && head_type != HEAD3_ENDARC {
             return Err(format!(
                 "CRC16 de cabecera RAR3/4 inválido en offset {pos:#x}: esperado {head_crc:#06x}, obtenido {calc_crc:#06x}"
@@ -243,6 +267,8 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
                         unpacked_size,
                         packed_size,
                         crc32: file_crc,
+                        old_checksum: false,
+                        versioned: head_flags & 0x0800 != 0,
                         data_offset: head_end,
                         salt,
                     });
@@ -270,5 +296,67 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
         next_volume,
         is_solid,
         has_encrypted_headers,
+    })
+}
+
+/// RAR 1.4 guarda el tamaño de la cabecera principal junto a la firma.
+/// Los registros de archivo tienen un prefijo fijo de 21 bytes.
+fn parse_rar14(file: &mut File, main: &[u8; 7], file_len: u64) -> io::Result<OldArchive> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Cabecera RAR 1.4 inválida");
+    let mut pos = u16::from_le_bytes([main[4], main[5]]) as u64;
+    if !(7..=file_len).contains(&pos) {
+        return Err(invalid());
+    }
+    let is_solid = main[6] & 8 != 0;
+    let mut entries = Vec::new();
+    let mut seen_file = false;
+    while pos < file_len {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut header = [0; 21];
+        file.read_exact(&mut header)?;
+        let packed_size = u32::from_le_bytes(header[..4].try_into().unwrap()) as u64;
+        let unpacked_size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as u64;
+        let checksum = u16::from_le_bytes([header[8], header[9]]);
+        let size = u16::from_le_bytes([header[10], header[11]]) as usize;
+        let name_len = header[19] as usize;
+        if size < header.len() + name_len || size as u64 > file_len - pos {
+            return Err(invalid());
+        }
+        let data_offset = pos + size as u64;
+        if packed_size > file_len - data_offset {
+            return Err(invalid());
+        }
+        let mut name = vec![0; name_len];
+        file.read_exact(&mut name)?;
+        let flags = header[17] as u16;
+        let is_dir = header[16] & 0x10 != 0;
+        entries.push(OldFileEntry {
+            name: String::from_utf8_lossy(&name).into_owned(),
+            is_dir,
+            is_solid: seen_file && is_solid,
+            is_encrypted: flags & LHD_PASSWORD != 0,
+            split_before: flags & LHD_SPLIT_BEFORE != 0,
+            split_after: flags & LHD_SPLIT_AFTER != 0,
+            unp_ver: if header[18] == 2 { 13 } else { 10 },
+            method: header[20],
+            win_size: 65536,
+            unpacked_size,
+            packed_size,
+            crc32: checksum.into(),
+            old_checksum: true,
+            versioned: false,
+            data_offset,
+            salt: None,
+        });
+        seen_file |= !is_dir;
+        pos = data_offset + packed_size;
+    }
+    Ok(OldArchive {
+        entries,
+        is_volume: main[6] & 1 != 0,
+        new_numbering: false,
+        next_volume: None,
+        is_solid,
+        has_encrypted_headers: false,
     })
 }

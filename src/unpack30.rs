@@ -6,6 +6,8 @@
 // Port de `unpack30.cpp` (UnRAR 7.2.4): descompresor LZ de RAR 3.0 (v29).
 // Incluye los seis filtros estándar reconocidos por UnRAR 7.2.4.
 
+mod vm;
+
 use std::collections::VecDeque;
 
 use crate::bit_input::BitInput;
@@ -34,6 +36,9 @@ const FILTER_AUDIO: u8 = 5;
 #[derive(Clone)]
 struct UnpackFilter30 {
     filter_type: u8,
+    index: usize,
+    regs: [u32; 7],
+    params: Vec<u8>,
     block_start: u64,
     block_length: usize,
     channels: usize,
@@ -50,9 +55,8 @@ const L_BITS: [usize; 28] = [
 ];
 const SD_DECODE: [usize; 8] = [0, 4, 8, 16, 32, 64, 128, 192];
 const SD_BITS: [usize; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
-const D_BIT_LENGTH_COUNTS: [usize; 19] = [
-    4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 14, 0, 12,
-];
+const D_BIT_LENGTH_COUNTS: [usize; 19] =
+    [4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 14, 0, 12];
 
 fn build_dist_tables() -> ([usize; DC30], [usize; DC30]) {
     let mut ddecode = [0usize; DC30];
@@ -110,7 +114,9 @@ fn standard_filter_type(code: &[u8]) -> u8 {
     }
 }
 
-fn read_vm_code(mut byte: impl FnMut() -> Result<u8, &'static str>) -> Result<(u8, Vec<u8>), &'static str> {
+fn read_vm_code(
+    mut byte: impl FnMut() -> Result<u8, &'static str>,
+) -> Result<(u8, Vec<u8>), &'static str> {
     let first = byte()?;
     let length = match (first & 7) as usize + 1 {
         7 => byte()? as usize + 7,
@@ -150,7 +156,12 @@ fn vm_set_bits(data: &mut [u8], bit_pos: usize, bit_count: usize, value: u32) {
     }
 }
 
-fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_offset: u64) -> Option<bool> {
+fn apply_filter30(
+    src: &mut [u8],
+    dst: &mut Vec<u8>,
+    flt: &UnpackFilter30,
+    file_offset: u64,
+) -> Option<bool> {
     let data_size = src.len();
     match flt.filter_type {
         FILTER_E8 | FILTER_E8E9 => {
@@ -166,7 +177,8 @@ fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_
                     let addr = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
                     if addr & 0x8000_0000 != 0 {
                         if addr.wrapping_add(offset) & 0x8000_0000 == 0 {
-                            src[pos..pos + 4].copy_from_slice(&addr.wrapping_add(0x0100_0000).to_le_bytes());
+                            src[pos..pos + 4]
+                                .copy_from_slice(&addr.wrapping_add(0x0100_0000).to_le_bytes());
                         }
                     } else if addr.wrapping_sub(0x0100_0000) & 0x8000_0000 != 0 {
                         src[pos..pos + 4].copy_from_slice(&addr.wrapping_sub(offset).to_le_bytes());
@@ -192,7 +204,12 @@ fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_
                             let start = i * 41 + 5;
                             if vm_get_bits(&src[cur..], start + 37, 4) == 5 {
                                 let offset = vm_get_bits(&src[cur..], start + 13, 20);
-                                vm_set_bits(&mut src[cur..], start + 13, 20, offset.wrapping_sub(file_offset) & 0x000f_ffff);
+                                vm_set_bits(
+                                    &mut src[cur..],
+                                    start + 13,
+                                    20,
+                                    offset.wrapping_sub(file_offset) & 0x000f_ffff,
+                                );
                             }
                         }
                     }
@@ -224,7 +241,11 @@ fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_
         }
         FILTER_RGB => {
             let width = flt.width.checked_sub(3)?;
-            if data_size < 3 || data_size > FILTER_BLOCK_LIMIT30 / 2 || width > data_size || flt.pos_r > 2 {
+            if data_size < 3
+                || data_size > FILTER_BLOCK_LIMIT30 / 2
+                || width > data_size
+                || flt.pos_r > 2
+            {
                 return None;
             }
             dst.clear();
@@ -241,8 +262,16 @@ fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_
                         let pa = p.abs_diff(prev as i32);
                         let pb = p.abs_diff(upper);
                         let pc = p.abs_diff(upper_left);
-                        if pa <= pb && pa <= pc { prev } else if pb <= pc { upper as usize } else { upper_left as usize }
-                    } else { prev };
+                        if pa <= pb && pa <= pc {
+                            prev
+                        } else if pb <= pc {
+                            upper as usize
+                        } else {
+                            upper_left as usize
+                        }
+                    } else {
+                        prev
+                    };
                     prev = predicted.wrapping_sub(src[src_pos] as usize) & 0xff;
                     dst[i] = prev as u8;
                     src_pos += 1;
@@ -283,16 +312,26 @@ fn apply_filter30(src: &mut [u8], dst: &mut Vec<u8>, flt: &UnpackFilter30, file_
                     prev_delta = decoded.wrapping_sub(prev_byte as u8) as i8 as i32;
                     prev_byte = decoded as i32;
                     let d = cur_byte as i8 as i32 * 8;
-                    let terms = [d, d-d1, d+d1, d-d2, d+d2, d-d3, d+d3];
-                    for j in 0..7 { dif[j] += terms[j].unsigned_abs() as u64; }
+                    let terms = [d, d - d1, d + d1, d - d2, d + d2, d - d3, d + d3];
+                    for j in 0..7 {
+                        dif[j] += terms[j].unsigned_abs() as u64;
+                    }
                     if byte_count & 0x1f == 0 {
                         let mut best = 0usize;
-                        for j in 1..7 { if dif[j] < dif[best] { best = j; } }
+                        for j in 1..7 {
+                            if dif[j] < dif[best] {
+                                best = j;
+                            }
+                        }
                         dif.fill(0);
                         match best {
-                            1 => k1 = (k1 - 1).max(-17), 2 => k1 = (k1 + 1).min(16),
-                            3 => k2 = (k2 - 1).max(-17), 4 => k2 = (k2 + 1).min(16),
-                            5 => k3 = (k3 - 1).max(-17), 6 => k3 = (k3 + 1).min(16), _ => {}
+                            1 => k1 = (k1 - 1).max(-17),
+                            2 => k1 = (k1 + 1).min(16),
+                            3 => k2 = (k2 - 1).max(-17),
+                            4 => k2 = (k2 + 1).min(16),
+                            5 => k3 = (k3 - 1).max(-17),
+                            6 => k3 = (k3 + 1).min(16),
+                            _ => {}
                         }
                     }
                     src_pos += 1;
@@ -332,6 +371,11 @@ pub struct Unpacker30 {
     tables_read: bool,
     filters: VecDeque<UnpackFilter30>,
     filter_types: Vec<u8>,
+    programs: Vec<Option<vm::Program>>,
+    invocations: Vec<u32>,
+    vm_budget: usize,
+    vm_bytes: usize,
+    raw_position: u64,
     old_filter_lengths: Vec<usize>,
     last_filter: usize,
     filter_src: Vec<u8>,
@@ -363,6 +407,11 @@ impl Unpacker30 {
             tables_read: false,
             filters: VecDeque::new(),
             filter_types: Vec::new(),
+            programs: Vec::new(),
+            invocations: Vec::new(),
+            vm_budget: 0,
+            vm_bytes: 0,
+            raw_position: 0,
             old_filter_lengths: Vec::new(),
             last_filter: 0,
             filter_src: Vec::new(),
@@ -415,6 +464,9 @@ impl Unpacker30 {
                         return Err("Reinicio RarVM con filtros pendientes");
                     }
                     self.filter_types.clear();
+                    self.programs.clear();
+                    self.invocations.clear();
+                    self.vm_bytes = 0;
                     self.old_filter_lengths.clear();
                     0
                 }
@@ -423,7 +475,8 @@ impl Unpacker30 {
         } else {
             self.last_filter
         };
-        if index > self.filter_types.len() || index >= MAX_FILTERS30
+        if index > self.filter_types.len()
+            || index >= MAX_FILTERS30
             || self.filters.len() >= MAX_FILTERS30
         {
             return Err("Índice o número de filtros RAR3 inválido");
@@ -446,7 +499,9 @@ impl Unpacker30 {
         }
 
         let mut regs = [0u32; 7];
+        regs[3] = vm::GLOBAL as u32;
         regs[4] = length as u32;
+        regs[5] = self.invocations.get(index).copied().unwrap_or(0);
         if flags & 0x10 != 0 {
             let mask = read_filter_bits(&mut inp, 7)?;
             for (i, register) in regs.iter_mut().enumerate() {
@@ -454,9 +509,6 @@ impl Unpacker30 {
                     *register = vm_read_data(&mut inp)?;
                 }
             }
-        }
-        if regs[4] as usize != length {
-            return Err("Tamaño de salida RarVM distinto del bloque");
         }
 
         let filter_type = if let Some(&filter_type) = self.filter_types.get(index) {
@@ -467,27 +519,53 @@ impl Unpacker30 {
             if size == 0 || size > code.len().saturating_sub(inp.in_addr) {
                 return Err("Programa RarVM truncado");
             }
-            let program = (0..size).map(|_| read_filter_bits(&mut inp, 8).map(|b| b as u8))
+            let program = (0..size)
+                .map(|_| read_filter_bits(&mut inp, 8).map(|b| b as u8))
                 .collect::<Result<Vec<_>, _>>()?;
             let filter_type = standard_filter_type(&program);
-            if filter_type == FILTER_NONE {
-                return Err("Programa RarVM desconocido: UnRAR 7.2.4 reconoce seis filtros estándar");
-            }
+            let custom = if filter_type == FILTER_NONE {
+                self.vm_bytes += size;
+                if self.vm_bytes > 1024 * 1024 {
+                    return Err("Demasiados programas RarVM");
+                }
+                Some(vm::Program::parse(&program)?)
+            } else {
+                None
+            };
+            self.programs.push(custom);
+            self.invocations.push(0);
             self.filter_types.push(filter_type);
             self.old_filter_lengths.push(length);
             filter_type
         };
 
+        if filter_type != FILTER_NONE && regs[4] as usize != length {
+            return Err("Tamaño de filtro estándar inválido");
+        }
+        self.invocations[index] = self.invocations[index].wrapping_add(1);
+        let mut params = Vec::new();
+        if flags & 8 != 0 {
+            let size = vm_read_data(&mut inp)? as usize;
+            if size > vm::MAX_DATA {
+                return Err("Parámetros RarVM demasiado grandes");
+            }
+            for _ in 0..size {
+                params.push(read_filter_bits(&mut inp, 8)? as u8);
+            }
+        }
         let pending = (self.unp_ptr.wrapping_sub(self.wr_ptr)) & self.win_mask;
-        let start = self.written_file_size + pending as u64 + u64::from(offset);
+        let start = self.raw_position + pending as u64 + u64::from(offset);
         if let Some(previous) = self.filters.back() {
-            let same_block = start == previous.block_start && length == previous.block_length;
+            let same_block = start == previous.block_start;
             if !same_block && start < previous.block_start + previous.block_length as u64 {
                 return Err("Filtros RAR3 superpuestos");
             }
         }
         self.filters.push_back(UnpackFilter30 {
             filter_type,
+            index,
+            regs,
+            params,
             block_start: start,
             block_length: length,
             channels: regs[0] as usize,
@@ -500,17 +578,22 @@ impl Unpacker30 {
 
     fn flush_window(&mut self, out: &mut impl FnMut(&[u8])) -> Result<(), &'static str> {
         let mut available = self.unp_ptr.wrapping_sub(self.wr_ptr) & self.win_mask;
-        if available as u64 > self.dest_unp_size - self.written_file_size {
-            return Err("Salida RAR3 mayor al tamaño declarado");
-        }
 
         while available > 0 {
             let filter = self.filters.front();
             let plain = match filter {
-                Some(filter) => (filter.block_start - self.written_file_size).min(available as u64) as usize,
+                Some(filter) => filter
+                    .block_start
+                    .checked_sub(self.raw_position)
+                    .ok_or("Solapamiento de filtros RAR3")?
+                    .min(available as u64) as usize,
                 None => available,
             };
             if plain > 0 {
+                if plain as u64 > self.dest_unp_size - self.written_file_size {
+                    return Err("Exceso de salida RAR3");
+                }
+                self.raw_position += plain as u64;
                 let first = plain.min(self.win_size - self.wr_ptr);
                 out(&self.window[self.wr_ptr..self.wr_ptr + first]);
                 if first < plain {
@@ -528,20 +611,47 @@ impl Unpacker30 {
             }
             let first = length.min(self.win_size - self.wr_ptr);
             self.filter_src.clear();
-            self.filter_src.extend_from_slice(&self.window[self.wr_ptr..self.wr_ptr + first]);
-            self.filter_src.extend_from_slice(&self.window[..length - first]);
-            while self.filters.front().is_some_and(|f| f.block_start == self.written_file_size) {
+            self.filter_src
+                .extend_from_slice(&self.window[self.wr_ptr..self.wr_ptr + first]);
+            self.filter_src
+                .extend_from_slice(&self.window[..length - first]);
+            while self
+                .filters
+                .front()
+                .is_some_and(|f| f.block_start == self.raw_position)
+            {
                 let filter = self.filters.pop_front().unwrap();
+                if filter.block_length != self.filter_src.len() {
+                    return Err("Longitud de filtro encadenado incorrecta");
+                }
+                if let Some(program) = &mut self.programs[filter.index] {
+                    program.execute(
+                        &mut self.filter_src,
+                        filter.regs,
+                        self.written_file_size,
+                        &filter.params,
+                        &mut self.vm_budget,
+                    )?;
+                    continue;
+                }
                 let swapped = apply_filter30(
-                    &mut self.filter_src, &mut self.filter_dst, &filter, self.written_file_size,
-                ).ok_or("Parámetros de filtro RAR3 inválidos")?;
+                    &mut self.filter_src,
+                    &mut self.filter_dst,
+                    &filter,
+                    self.written_file_size,
+                )
+                .ok_or("Parámetros de filtro RAR3 inválidos")?;
                 if swapped {
                     std::mem::swap(&mut self.filter_src, &mut self.filter_dst);
                 }
             }
+            if self.filter_src.len() as u64 > self.dest_unp_size - self.written_file_size {
+                return Err("Exceso de salida de filtro RAR3");
+            }
+            self.raw_position += length as u64;
             out(&self.filter_src);
             self.wr_ptr = (self.wr_ptr + length) & self.win_mask;
-            self.written_file_size += length as u64;
+            self.written_file_size += self.filter_src.len() as u64;
             available -= length;
         }
         Ok(())
@@ -558,7 +668,7 @@ impl Unpacker30 {
             if !self.ppm.decode_init(inp, &mut self.ppm_esc_char) {
                 return Err("Fallo inicializando bloque PPMd RAR3");
             }
-            self.tables_read = true;
+            self.tables_read = false;
             return Ok(());
         }
         self.is_ppm = false;
@@ -681,9 +791,14 @@ impl Unpacker30 {
             self.prev_ptr = 0;
             self.first_win_done = false;
             self.filter_types.clear();
+            self.programs.clear();
+            self.invocations.clear();
+            self.vm_bytes = 0;
             self.old_filter_lengths.clear();
             self.last_filter = 0;
         }
+        self.raw_position = 0;
+        self.vm_budget = 25_000_000;
         self.filters.clear();
         self.written_file_size = 0;
         self.dest_unp_size = unpacked_size;
@@ -727,7 +842,9 @@ impl Unpacker30 {
                         2 => break,
                         3 => {
                             let (flags, code) = read_vm_code(|| {
-                                self.ppm.decode_char(&mut inp).ok_or("Filtro PPMd RAR3 truncado")
+                                self.ppm
+                                    .decode_char(&mut inp)
+                                    .ok_or("Filtro PPMd RAR3 truncado")
                             })?;
                             self.add_filter(flags, &code)?;
                             continue;
@@ -841,7 +958,8 @@ impl Unpacker30 {
                 break;
             }
             if number == 257 {
-                let (flags, code) = read_vm_code(|| read_filter_bits(&mut inp, 8).map(|b| b as u8))?;
+                let (flags, code) =
+                    read_vm_code(|| read_filter_bits(&mut inp, 8).map(|b| b as u8))?;
                 self.add_filter(flags, &code)?;
                 continue;
             }
@@ -888,5 +1006,66 @@ impl Unpacker30 {
             return Err("Salida o filtro RAR3 truncado");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn apply(kind: u8, mut data: Vec<u8>, offset: u64) -> Vec<u8> {
+        let filter = UnpackFilter30 {
+            filter_type: kind,
+            index: 0,
+            regs: [0; 7],
+            params: Vec::new(),
+            block_start: 0,
+            block_length: data.len(),
+            channels: 2,
+            pos_r: 0,
+            width: 6,
+        };
+        let mut dst = Vec::new();
+        if apply_filter30(&mut data, &mut dst, &filter, offset).unwrap() {
+            dst
+        } else {
+            data
+        }
+    }
+
+    #[test]
+    fn relative_addresses_depend_on_opcode_and_file_offset() {
+        let data = vec![0xe8, 16, 0, 0, 0, 0xe9, 32, 0, 0, 0];
+        assert_eq!(
+            apply(FILTER_E8, data.clone(), 2),
+            [0xe8, 13, 0, 0, 0, 0xe9, 32, 0, 0, 0]
+        );
+        assert_eq!(
+            apply(FILTER_E8E9, data, 2),
+            [0xe8, 13, 0, 0, 0, 0xe9, 24, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn itanium_uses_current_bundle() {
+        let mut data = vec![0; 48];
+        data[16] = 0x10;
+        let slot = 2 * 41 + 5;
+        vm_set_bits(&mut data[16..], slot + 37, 4, 5);
+        vm_set_bits(&mut data[16..], slot + 13, 20, 12);
+        let output = apply(FILTER_ITANIUM, data, 32);
+        assert_eq!(vm_get_bits(&output[16..], slot + 13, 20), 9);
+        assert_eq!(output[..16], [0; 16]);
+    }
+
+    #[test]
+    fn interleaved_channels_and_rgb_prediction() {
+        let residuals = vec![1, 2, 3, 4];
+        assert_eq!(
+            apply(FILTER_DELTA, residuals.clone(), 0),
+            [255, 253, 253, 249]
+        );
+        assert_eq!(apply(FILTER_AUDIO, residuals, 0), [255, 253, 253, 249]);
+        assert_eq!(apply(FILTER_RGB, vec![1, 2, 3], 0), [253, 254, 251]);
     }
 }

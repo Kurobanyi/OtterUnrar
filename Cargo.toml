@@ -1,0 +1,16 @@
+[package]
+name = "unrar-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Port progresivo a Rust puro del descompresor UnRAR 7.2.4 (solo lectura/descompresión, sin compresión RAR)."
+license-file = "LICENSE"
+
+[[bin]]
+name = "unrar-rs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

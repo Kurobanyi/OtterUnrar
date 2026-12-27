@@ -1,0 +1,7 @@
+/target/
+/reference/
+/bench/cpp_hash_bench
+/testdata/store_128mb.rar
+*.swp
+*~
+.DS_Store

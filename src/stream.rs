@@ -1,0 +1,307 @@
+// UnRAR source code may be used in any software to handle RAR archives
+// without limitations free of charge, but cannot be used to develop RAR
+// (WinRAR) compatible archiver and to re-create RAR compression algorithm,
+// which is proprietary.
+//
+// Lectura en streaming de archivos RAR 5.0/7.0 para evitar cargar el archivo completo en RAM.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+
+use crate::crc32::crc32;
+use crate::headers5::{
+    decode_dict_size, ParseError, FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_HASH_BLAKE2,
+    FHFL_CRC32, FHFL_DIRECTORY, FHFL_UTIME, HEAD5_CRYPT, HEAD5_ENDARC, HEAD5_FILE, HEAD5_MAIN,
+    HEAD5_SERVICE, HFL_DATA, HFL_EXTRA, HFL_SPLITAFTER, HFL_SPLITBEFORE, RAR5_SIGNATURE,
+};
+use crate::vint::read_vint;
+
+#[derive(Debug, Clone)]
+pub struct Crypt5Params {
+    pub use_hash_mac: bool,
+    pub lg2_count: u8,
+    pub salt: [u8; 16],
+    pub iv: [u8; 16],
+    pub psw_check: Option<[u8; 8]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_solid: bool,
+    pub is_encrypted: bool,
+    pub crypt: Option<Crypt5Params>,
+    pub split_before: bool,
+    pub split_after: bool,
+    #[allow(dead_code)]
+    pub algo_version: u8,
+    pub method: u8,
+    pub dict_size: usize,
+    pub extra_dist: bool,
+    pub unpacked_size: u64,
+    pub packed_size: u64,
+    pub crc32: Option<u32>,
+    pub blake2sp: Option<[u8; 32]>,
+    #[allow(dead_code)]
+    pub mtime: Option<u32>,
+    pub data_offset: u64,
+}
+
+#[derive(Debug)]
+pub struct StreamArchive5 {
+    pub entries: Vec<StreamEntry>,
+    #[allow(dead_code)]
+    pub is_solid: bool,
+}
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut read_total = 0;
+    while read_total < buf.len() {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(read_total)
+}
+
+/// Parsea solo las cabeceras de un archivo RAR 5.0/7.0 saltando las áreas de datos con `seek()`.
+pub fn parse_rar5_file(file: &mut File) -> Result<StreamArchive5, String> {
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+
+    let mut sig = [0u8; 8];
+    if read_exact_or_eof(file, &mut sig).map_err(|e| e.to_string())? < 8 || sig != RAR5_SIGNATURE {
+        return Err(ParseError::NotRar5.to_string());
+    }
+
+    let mut pos = 8u64;
+    let mut entries = Vec::new();
+    let mut is_solid = false;
+
+    while pos + 7 <= file_len {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        let mut prefix = [0u8; 14]; // 4 bytes CRC + hasta 10 bytes vint header_size
+        let n = read_exact_or_eof(file, &mut prefix).map_err(|e| e.to_string())?;
+        if n < 7 {
+            break;
+        }
+        let head_crc = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+        let mut p = 4usize;
+        let head_size = read_vint(&prefix[..n], &mut p)
+            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+        let vint_len = p - 4;
+        let head_body_start = pos + p as u64;
+        let head_end = head_body_start
+            .checked_add(head_size)
+            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+        if head_end > file_len {
+            return Err(ParseError::Truncated { offset: pos as usize }.to_string());
+        }
+
+        // Leer [size_vint .. head_end] para validar CRC32 y parsear campos
+        let mut header_buf = vec![0u8; vint_len + head_size as usize];
+        header_buf[..vint_len].copy_from_slice(&prefix[4..p]);
+        file.seek(SeekFrom::Start(head_body_start))
+            .map_err(|e| e.to_string())?;
+        file.read_exact(&mut header_buf[vint_len..])
+            .map_err(|e| e.to_string())?;
+
+        let actual_crc = crc32(&header_buf);
+        if actual_crc != head_crc {
+            return Err(ParseError::BadHeaderCrc {
+                offset: pos as usize,
+                expected: head_crc,
+                actual: actual_crc,
+            }
+            .to_string());
+        }
+
+        let mut hpos = vint_len;
+        let head_type = read_vint(&header_buf, &mut hpos)
+            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+        let head_flags = read_vint(&header_buf, &mut hpos)
+            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+        let extra_size = if (head_flags & HFL_EXTRA) != 0 {
+            read_vint(&header_buf, &mut hpos)
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?
+                as usize
+        } else {
+            0
+        };
+        let data_size = if (head_flags & HFL_DATA) != 0 {
+            read_vint(&header_buf, &mut hpos)
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?
+        } else {
+            0
+        };
+
+        let data_start = head_end;
+        let data_end = data_start
+            .checked_add(data_size)
+            .ok_or_else(|| ParseError::Truncated {
+                offset: data_start as usize,
+            }
+            .to_string())?;
+        if data_end > file_len {
+            return Err(ParseError::Truncated {
+                offset: data_start as usize,
+            }
+            .to_string());
+        }
+
+        match head_type {
+            HEAD5_MAIN => {
+                let arc_flags = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                if (arc_flags & 0x0004) != 0 {
+                    is_solid = true;
+                }
+            }
+            HEAD5_CRYPT => return Err(ParseError::EncryptedHeaders.to_string()),
+            HEAD5_FILE => {
+                let file_flags = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                let unpacked_size = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                let _attrs = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                let mtime = if (file_flags & FHFL_UTIME) != 0 {
+                    if hpos + 4 > header_buf.len() {
+                        return Err(ParseError::Truncated { offset: hpos }.to_string());
+                    }
+                    let t = u32::from_le_bytes([
+                        header_buf[hpos],
+                        header_buf[hpos + 1],
+                        header_buf[hpos + 2],
+                        header_buf[hpos + 3],
+                    ]);
+                    hpos += 4;
+                    Some(t)
+                } else {
+                    None
+                };
+                let file_crc = if (file_flags & FHFL_CRC32) != 0 {
+                    if hpos + 4 > header_buf.len() {
+                        return Err(ParseError::Truncated { offset: hpos }.to_string());
+                    }
+                    let c = u32::from_le_bytes([
+                        header_buf[hpos],
+                        header_buf[hpos + 1],
+                        header_buf[hpos + 2],
+                        header_buf[hpos + 3],
+                    ]);
+                    hpos += 4;
+                    Some(c)
+                } else {
+                    None
+                };
+                let comp_info = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                let _host_os = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+                let name_len = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?
+                    as usize;
+                if hpos + name_len > header_buf.len() {
+                    return Err(ParseError::Truncated { offset: hpos }.to_string());
+                }
+                let name = String::from_utf8_lossy(&header_buf[hpos..hpos + name_len]).into_owned();
+                hpos += name_len;
+
+                let (dict_size, entry_solid, method, algo_version, extra_dist) =
+                    decode_dict_size(comp_info);
+
+                let mut is_encrypted = false;
+                let mut crypt_params: Option<Crypt5Params> = None;
+                let mut blake2sp_hash = None;
+                let extra_end = (hpos + extra_size).min(header_buf.len());
+                while hpos < extra_end {
+                    let rec_size = match read_vint(&header_buf, &mut hpos) {
+                        Some(v) => v as usize,
+                        None => break,
+                    };
+                    let rec_end = (hpos + rec_size).min(extra_end);
+                    let rec_type = match read_vint(&header_buf, &mut hpos) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    match rec_type {
+                        FHEXTRA_CRYPT => {
+                            is_encrypted = true;
+                            if let (Some(_ver), Some(cflags)) =
+                                (read_vint(&header_buf, &mut hpos), read_vint(&header_buf, &mut hpos))
+                            {
+                                if hpos + 1 + 16 + 16 <= rec_end {
+                                    let lg2_count = header_buf[hpos];
+                                    hpos += 1;
+                                    let mut salt = [0u8; 16];
+                                    salt.copy_from_slice(&header_buf[hpos..hpos + 16]);
+                                    hpos += 16;
+                                    let mut iv = [0u8; 16];
+                                    iv.copy_from_slice(&header_buf[hpos..hpos + 16]);
+                                    hpos += 16;
+                                    let psw_check = if (cflags & 0x01) != 0 && hpos + 8 <= rec_end {
+                                        let mut chk = [0u8; 8];
+                                        chk.copy_from_slice(&header_buf[hpos..hpos + 8]);
+                                        Some(chk)
+                                    } else {
+                                        None
+                                    };
+                                    crypt_params = Some(Crypt5Params {
+                                        use_hash_mac: (cflags & 0x02) != 0,
+                                        lg2_count,
+                                        salt,
+                                        iv,
+                                        psw_check,
+                                    });
+                                }
+                            }
+                        }
+                        FHEXTRA_HASH => {
+                            if let Some(hash_type) = read_vint(&header_buf, &mut hpos) {
+                                if hash_type == FHEXTRA_HASH_BLAKE2 && hpos + 32 <= rec_end {
+                                    let mut h = [0u8; 32];
+                                    h.copy_from_slice(&header_buf[hpos..hpos + 32]);
+                                    blake2sp_hash = Some(h);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    hpos = rec_end;
+                }
+
+                entries.push(StreamEntry {
+                    name,
+                    is_dir: (file_flags & FHFL_DIRECTORY) != 0,
+                    is_solid: entry_solid,
+                    is_encrypted,
+                    crypt: crypt_params,
+                    split_before: (head_flags & HFL_SPLITBEFORE) != 0,
+                    split_after: (head_flags & HFL_SPLITAFTER) != 0,
+                    algo_version,
+                    method,
+                    dict_size,
+                    extra_dist,
+                    unpacked_size,
+                    packed_size: data_size,
+                    crc32: file_crc,
+                    blake2sp: blake2sp_hash,
+                    mtime,
+                    data_offset: data_start,
+                });
+            }
+            HEAD5_SERVICE => {}
+            HEAD5_ENDARC => break,
+            _ => {}
+        }
+
+        pos = data_end;
+    }
+
+    Ok(StreamArchive5 { entries, is_solid })
+}

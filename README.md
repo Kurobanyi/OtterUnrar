@@ -34,7 +34,7 @@ cargo build --release
 | --- | ---: | ---: | --- |
 | CRC-32 (`0xde01d3c0`) | `114.88 ms` (`2228.4 MB/s`) | `154.14 ms` (`1660.8 MB/s`) | `0.75×` |
 | BLAKE2sp 1T (`e702f029...`) | `1389.07 ms` (`184.3 MB/s`) | `1300.44 ms` (`196.9 MB/s`) | `1.07×` |
-| BLAKE2sp 4T (`e702f029...`) | — | **`468.65 ms` (`546.3 MB/s`)** | **`2.96×` vs C++ 1T** |
+| BLAKE2sp 4T (`e702f029...`) | `458.72 ms` (`558.1 MB/s`) | **`420.74 ms` (`608.5 MB/s`)** | **`1.09×` (Rust +9.0 %)** |
 
 **CLI streaming (`store_128mb.rar`, 128 MB, mediana de 5 corridas):**
 - `t`: C++ `66.60 ms` (`1922.0 MB/s`) vs Rust `109.65 ms` (`1167.4 MB/s`)

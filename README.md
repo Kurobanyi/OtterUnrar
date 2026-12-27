@@ -17,6 +17,7 @@ Port progresivo en **Rust puro** (0 dependencias externas, 0 bloques `unsafe`) d
 
 ## Pendiente
 
+- Descompresión RAR 1.3 comprimida (la rutina de descifrado del flujo existe, pero el dispatcher todavía no tiene un unpacker v13).
 - Volúmenes múltiples (RAR3/4 y RAR5), incluidos archivos que continúan entre volúmenes.
 - Filtros RarVM personalizados de RAR 3.0 (`unpack30.rs`); los bloques LZ y PPMd RAR3 se decodifican, pero los filtros VM todavía devuelven un error explícito.
 

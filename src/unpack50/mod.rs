@@ -712,11 +712,13 @@ impl Unpacker50 {
             self.first_win_done |= self.prev_ptr > self.unp_ptr;
             self.prev_ptr = self.unp_ptr;
 
-            let block_end_addr = header.block_start as i64 + header.block_size - 1;
-            if (inp.in_addr as i64) >= block_end_addr {
+            let block_end = |h: &BlockHeader| h.block_start as i64 + h.block_size - 1;
+            if (inp.in_addr as i64) >= block_end(&header) {
                 let mut file_done = false;
-                while (inp.in_addr as i64) > block_end_addr
-                    || ((inp.in_addr as i64) == block_end_addr
+                // El final se recalcula en cada vuelta: la cabecera cambia
+                // al pasar al bloque siguiente.
+                while (inp.in_addr as i64) > block_end(&header)
+                    || ((inp.in_addr as i64) == block_end(&header)
                         && inp.in_bit >= header.block_bit_size)
                 {
                     if header.last_block_in_file {

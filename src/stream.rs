@@ -8,12 +8,14 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
+use crate::aes::Aes256;
 use crate::crc32::crc32;
 use crate::headers5::{
     decode_dict_size, ParseError, FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_HASH_BLAKE2,
     FHFL_CRC32, FHFL_DIRECTORY, FHFL_UTIME, HEAD5_CRYPT, HEAD5_ENDARC, HEAD5_FILE, HEAD5_MAIN,
     HEAD5_SERVICE, HFL_DATA, HFL_EXTRA, HFL_SPLITAFTER, HFL_SPLITBEFORE, RAR5_SIGNATURE,
 };
+use crate::sha256::{pbkdf2_rar5, sha256};
 use crate::vint::read_vint;
 
 #[derive(Debug, Clone)]
@@ -69,7 +71,8 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Parsea solo las cabeceras de un archivo RAR 5.0/7.0 saltando las áreas de datos con `seek()`.
-pub fn parse_rar5_file(file: &mut File) -> Result<StreamArchive5, String> {
+/// Soporta cabeceras cifradas (`-hp` / `HEAD5_CRYPT`) si se proporciona `password`.
+pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<StreamArchive5, String> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
 
@@ -81,37 +84,83 @@ pub fn parse_rar5_file(file: &mut File) -> Result<StreamArchive5, String> {
     let mut pos = 8u64;
     let mut entries = Vec::new();
     let mut is_solid = false;
+    let mut header_key: Option<[u8; 32]> = None;
 
     while pos + 7 <= file_len {
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let mut prefix = [0u8; 14]; // 4 bytes CRC + hasta 10 bytes vint header_size
-        let n = read_exact_or_eof(file, &mut prefix).map_err(|e| e.to_string())?;
-        if n < 7 {
-            break;
-        }
-        let head_crc = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
-        let mut p = 4usize;
-        let head_size = read_vint(&prefix[..n], &mut p)
-            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
-        let vint_len = p - 4;
-        let head_body_start = pos + p as u64;
-        let head_end = head_body_start
-            .checked_add(head_size)
-            .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
-        if head_end > file_len {
-            return Err(ParseError::Truncated { offset: pos as usize }.to_string());
-        }
 
-        // Leer [size_vint .. head_end] para validar CRC32 y parsear campos
-        let mut header_buf = vec![0u8; vint_len + head_size as usize];
-        header_buf[..vint_len].copy_from_slice(&prefix[4..p]);
-        file.seek(SeekFrom::Start(head_body_start))
-            .map_err(|e| e.to_string())?;
-        file.read_exact(&mut header_buf[vint_len..])
-            .map_err(|e| e.to_string())?;
+        let (head_crc, vint_len, header_buf, head_end) = if let Some(ref hkey) = header_key {
+            // Cabecera cifrada: 16 bytes IV + bloques AES-256-CBC de 16 bytes
+            if pos + 32 > file_len {
+                break;
+            }
+            let mut iv = [0u8; 16];
+            file.read_exact(&mut iv).map_err(|e| e.to_string())?;
+            let mut first_blk = [0u8; 16];
+            file.read_exact(&mut first_blk).map_err(|e| e.to_string())?;
+            let aes = Aes256::new(hkey);
+            aes.decrypt_cbc(&iv, &mut first_blk);
+
+            let head_crc = u32::from_le_bytes([first_blk[0], first_blk[1], first_blk[2], first_blk[3]]);
+            let mut p = 4usize;
+            let head_size = read_vint(&first_blk, &mut p)
+                .ok_or_else(|| "Cabecera cifrada RAR5 inválida o contraseña incorrecta".to_string())?;
+            let vint_len = p - 4;
+            let total_plain = p + head_size as usize;
+            let aligned_total = (total_plain + 15) & !15;
+            if pos + 16 + aligned_total as u64 > file_len {
+                return Err(ParseError::Truncated { offset: pos as usize }.to_string());
+            }
+            let mut full_plain = vec![0u8; aligned_total];
+            full_plain[..16].copy_from_slice(&first_blk);
+            if aligned_total > 16 {
+                file.read_exact(&mut full_plain[16..])
+                    .map_err(|e| e.to_string())?;
+                // Continuar CBC usando el bloque cifrado previo como IV
+                // (leemos el bloque cifrado anterior antes de descifrar)
+                file.seek(SeekFrom::Start(pos + 16))
+                    .map_err(|e| e.to_string())?;
+                let mut enc_all = vec![0u8; aligned_total];
+                file.read_exact(&mut enc_all).map_err(|e| e.to_string())?;
+                aes.decrypt_cbc(&iv, &mut enc_all);
+                full_plain = enc_all;
+            }
+            let header_buf = full_plain[4..total_plain].to_vec();
+            let head_end = pos + 16 + aligned_total as u64;
+            (head_crc, vint_len, header_buf, head_end)
+        } else {
+            let mut prefix = [0u8; 14]; // 4 bytes CRC + hasta 10 bytes vint header_size
+            let n = read_exact_or_eof(file, &mut prefix).map_err(|e| e.to_string())?;
+            if n < 7 {
+                break;
+            }
+            let head_crc = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+            let mut p = 4usize;
+            let head_size = read_vint(&prefix[..n], &mut p)
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+            let vint_len = p - 4;
+            let head_body_start = pos + p as u64;
+            let head_end = head_body_start
+                .checked_add(head_size)
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+            if head_end > file_len {
+                return Err(ParseError::Truncated { offset: pos as usize }.to_string());
+            }
+
+            let mut header_buf = vec![0u8; vint_len + head_size as usize];
+            header_buf[..vint_len].copy_from_slice(&prefix[4..p]);
+            file.seek(SeekFrom::Start(head_body_start))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut header_buf[vint_len..])
+                .map_err(|e| e.to_string())?;
+            (head_crc, vint_len, header_buf, head_end)
+        };
 
         let actual_crc = crc32(&header_buf);
         if actual_crc != head_crc {
+            if header_key.is_some() {
+                return Err("contraseña incorrecta o cabecera cifrada RAR5 dañada".to_string());
+            }
             return Err(ParseError::BadHeaderCrc {
                 offset: pos as usize,
                 expected: head_crc,
@@ -161,7 +210,40 @@ pub fn parse_rar5_file(file: &mut File) -> Result<StreamArchive5, String> {
                     is_solid = true;
                 }
             }
-            HEAD5_CRYPT => return Err(ParseError::EncryptedHeaders.to_string()),
+            HEAD5_CRYPT => {
+                let Some(pwd) = password else {
+                    return Err("Cabeceras cifradas (-hp): pase -p<contraseña>".to_string());
+                };
+                let _crypt_ver = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| "HEAD5_CRYPT inválido".to_string())?;
+                let enc_flags = read_vint(&header_buf, &mut hpos)
+                    .ok_or_else(|| "HEAD5_CRYPT inválido".to_string())?;
+                if hpos + 1 + 16 > header_buf.len() {
+                    return Err("HEAD5_CRYPT truncado".to_string());
+                }
+                let lg2_count = header_buf[hpos];
+                hpos += 1;
+                let mut salt = [0u8; 16];
+                salt.copy_from_slice(&header_buf[hpos..hpos + 16]);
+                hpos += 16;
+
+                let (key, _, psw_check_val) = pbkdf2_rar5(pwd.as_bytes(), &salt, lg2_count);
+                if (enc_flags & 0x01) != 0 && hpos + 12 <= header_buf.len() {
+                    let expected_chk = &header_buf[hpos..hpos + 8];
+                    let csum = &header_buf[hpos + 8..hpos + 12];
+                    let chk_digest = sha256(expected_chk);
+                    if &chk_digest[..4] == csum {
+                        let mut actual_chk = [0u8; 8];
+                        for (i, &b) in psw_check_val.iter().enumerate() {
+                            actual_chk[i % 8] ^= b;
+                        }
+                        if actual_chk != expected_chk {
+                            return Err("contraseña incorrecta para cabeceras (-hp)".to_string());
+                        }
+                    }
+                }
+                header_key = Some(key);
+            }
             HEAD5_FILE => {
                 let file_flags = read_vint(&header_buf, &mut hpos)
                     .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;

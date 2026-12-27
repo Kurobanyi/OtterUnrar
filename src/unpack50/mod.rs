@@ -114,7 +114,7 @@ pub(crate) fn make_decode_tables(length_table: &[u8], dec: &mut DecodeTable, siz
         }
     }
 
-    dec.quick_bits = if size == NC || size == 299 {
+    dec.quick_bits = if size == NC || size == 299 || size == 298 {
         MAX_QUICK_DECODE_BITS
     } else {
         MAX_QUICK_DECODE_BITS.saturating_sub(3)

@@ -17,9 +17,10 @@ Port progresivo en **Rust puro** (0 dependencias externas, 0 bloques `unsafe`) d
 
 ## Pendiente
 
-- Cabeceras cifradas RAR3/4 (`-hp`).
-- Volúmenes múltiples (RAR3/4 y RAR5).
-- Filtros RarVM personalizados de RAR 3.0 (`unpack30.rs`).
+- Volúmenes múltiples (RAR3/4 y RAR5), incluidos archivos que continúan entre volúmenes.
+- Filtros RarVM personalizados de RAR 3.0 (`unpack30.rs`); los bloques LZ y PPMd RAR3 se decodifican, pero los filtros VM todavía devuelven un error explícito.
+
+El descifrado de cabeceras RAR3/4 (`-hp`) y los cifrados de datos RAR 1.3, 1.5, 2.x y 3.x/4.x ya están implementados en la rama `codex/finish-rust-port`.
 
 ## Uso
 

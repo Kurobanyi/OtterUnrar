@@ -1,13 +1,16 @@
 #include <cstdio>
-#include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <chrono>
 #include <vector>
 #include "rar.hpp"
 
-SSE_VERSION _SSE_Version = SSE_NONE;
+#ifndef RAR_SMP
+#error "Compile with -DRAR_SMP to measure 1T and 4T"
+#endif
 int main(int argc, char** argv) {
+    _SSE_Version = SSE_NONE; // Historical scalar baseline on x86-64.
     size_t mb = (argc > 1) ? std::strtoull(argv[1], nullptr, 10) : 256;
     size_t size = mb * 1024 * 1024;
     std::vector<byte> data(size);
@@ -21,23 +24,31 @@ int main(int argc, char** argv) {
     uint c = CRC32(0xffffffff, data.data(), size) ^ 0xffffffff;
     auto t1 = std::chrono::steady_clock::now();
     double crc_s = std::chrono::duration<double>(t1 - t0).count();
-    std::printf("CRC32 (%zu MB):    %.2f ms  (%.1f MB/s)  hash=0x%08x\n",
+    std::printf("CRC32 (%zu MiB):    %.2f ms  (%.1f MiB/s)  hash=0x%08x\n",
                 mb, crc_s * 1000.0, (double)mb / crc_s, c);
 
-    blake2sp_state st;
-    blake2sp_init(&st);
-    #ifdef RAR_SMP
-    st.MaxThreads = 1;
-    st.ThPool = nullptr;
-#endif
-    auto t2 = std::chrono::steady_clock::now();
-    blake2sp_update(&st, data.data(), size);
-    byte digest[32];
-    blake2sp_final(&st, digest);
-    auto t3 = std::chrono::steady_clock::now();
-    double b2_s = std::chrono::duration<double>(t3 - t2).count();
-    std::printf("BLAKE2sp (%zu MB): %.2f ms  (%.1f MB/s)  hash=%02x%02x%02x%02x...\n",
-                mb, b2_s * 1000.0, (double)mb / b2_s,
-                digest[0], digest[1], digest[2], digest[3]);
+    ThreadPool pool(4);
+    byte single[32];
+    for (uint threads : {1U, 4U}) {
+        blake2sp_state st;
+        blake2sp_init(&st);
+        st.MaxThreads = threads;
+        st.ThPool = threads == 1 ? nullptr : &pool;
+        auto start = std::chrono::steady_clock::now();
+        blake2sp_update(&st, data.data(), size);
+        byte digest[32];
+        blake2sp_final(&st, digest);
+        double seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start).count();
+        if (threads == 1)
+            std::memcpy(single, digest, sizeof single);
+        else if (std::memcmp(single, digest, sizeof single) != 0)
+            return 1;
+        std::printf("BLAKE2sp %uT (%zu MiB): %.2f ms  (%.1f MiB/s)  hash=",
+                    threads, mb, seconds * 1000, mb / seconds);
+        for (byte b : digest)
+            std::printf("%02x", (unsigned)b);
+        std::puts("");
+    }
     return 0;
 }

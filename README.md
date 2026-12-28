@@ -60,6 +60,47 @@ Mediciones en Linux x86-64 con AES, SHA y PCLMUL, compilación `release` predete
 | Almacenado con cifrado en volúmenes | 47,12 ms | 46,19 ms | 143,25 ms | 1,9 MiB | 1,8 MiB | 6,8 MiB |
 | Mixto comprimido y cifrado en cinco partes | 293,98 ms | 610,68 ms | 359,24 ms | 5,9 MiB | 73,8 MiB | 11,1 MiB |
 
+## Comparación con UnRAR C++ 7.2.4
+
+Medianas de cinco ejecuciones después de una de calentamiento, alternando el orden de los programas. Linux x86-64, AMD EPYC 9V74, cuota de dos CPU, GCC 14.2 y Rust 1.101.0. Los cuatro hilos comparten esa cuota. La referencia es la [revisión 7.2.4 del código fuente](https://github.com/pmachapman/unrar/commit/b61dea989ca8b5575152703c64355e6d3b12fb39), cuyo ejecutable muestra UnRAR 7.20. Las razones son tiempo C++ dividido por tiempo Rust. [Muestras individuales y hashes completos](bench/historical-results.txt).
+
+### Memoria, 256 MiB
+
+Se usa la misma secuencia determinista que en la tabla histórica. Se desactiva la ruta SSE de BLAKE2sp en la prueba C++ para conservar la referencia escalar. Rust usa las opciones predeterminadas, incluida la aceleración de CRC32. Los resultados miden esas configuraciones concretas. El CRC32 y los 32 bytes de BLAKE2sp coinciden entre C++ y Rust, tanto con uno como con cuatro hilos.
+
+| Prueba | C++ `-O3` | Rust `release` LTO | C++ / Rust |
+| --- | ---: | ---: | ---: |
+| CRC-32 (`0xde01d3c0`) | 89,16 ms (2.871,2 MiB/s) | 10,87 ms (23.551,1 MiB/s) | 8,20× |
+| BLAKE2sp 1T (`e702f029…`) | 1.251,56 ms (204,5 MiB/s) | 692,45 ms (369,7 MiB/s) | 1,81× |
+| BLAKE2sp 4T (`e702f029…`) | 643,51 ms (397,8 MiB/s) | 476,92 ms (536,8 MiB/s) | 1,35× |
+
+### CLI, 128 MiB almacenados sin compresión
+
+Se usó `store.rar` con un archivo de 128 MiB, método 0, CRC32 `bdc5a683`. El archivo histórico `store_128mb.rar` no estaba disponible. Las dos CLI usan sus opciones predeterminadas. Se incluye el inicio del proceso y se conserva la caché del sistema. Cada extracción usa un directorio vacío y se verifica por SHA-256 fuera del intervalo medido. El tiempo de extracción no incluye un `fsync` adicional.
+
+| Operación | C++ `-O3` | Rust `release` LTO | C++ / Rust |
+| --- | ---: | ---: | ---: |
+| `t` verificar | 34,34 ms (3.727,1 MiB/s) | 12,63 ms (10.138,5 MiB/s) | 2,72× |
+| `x` extraer | 53,36 ms (2.398,8 MiB/s) | 34,10 ms (3.753,2 MiB/s) | 1,56× |
+
+Para repetirlo con Python 3.11 o posterior, usa un directorio limpio con la revisión C++ indicada y un RAR sin compresión con un único archivo de 128 MiB.
+
+```bash
+ref=/ruta/al/codigo/unrar
+make -C "$ref" -j2 CXXFLAGS="-O3 -std=c++11 -Wno-switch -Wno-dangling-else"
+objects=()
+for obj in "$ref"/*.o; do
+    if [[ "${obj##*/}" != rar.o ]]; then objects+=("$obj"); fi
+done
+g++ -std=c++11 -O3 -pthread -DUNRAR -DRAR_SMP -D_FILE_OFFSET_BITS=64 \
+    -D_LARGEFILE_SOURCE -I"$ref" bench/cpp_hash_bench.cpp "${objects[@]}" -o bench/cpp_hash_bench
+cargo build --release --locked
+python3 bench/historical.py "$ref/unrar" /ruta/a/store.rar
+```
+
+<details>
+<summary>Mediciones anteriores</summary>
+
 ## Benchmarks históricos medidos vs UnRAR 7.2.4 C++
 
 **256 MB en memoria (hashes idénticos):**
@@ -72,3 +113,5 @@ Mediciones en Linux x86-64 con AES, SHA y PCLMUL, compilación `release` predete
 **CLI streaming (`store_128mb.rar`, 128 MB, mediana de 5 corridas):**
 - `t`: C++ `66.60 ms` (`1922.0 MB/s`) vs Rust `109.65 ms` (`1167.4 MB/s`)
 - `x`: C++ `103.46 ms` (`1237.2 MB/s`) vs Rust `150.00 ms` (`853.3 MB/s`)
+
+</details>

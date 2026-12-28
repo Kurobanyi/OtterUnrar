@@ -365,15 +365,10 @@ fn run_bench(mb: usize) {
         env::consts::ARCH,
         mb as f64 / start.elapsed().as_secs_f64()
     );
-    println!("CRC32 ({mb} MB):          {crc_ms:7.2} ms  ({crc_mbs:6.1} MB/s)  hash={c:#010x}");
-    println!(
-        "BLAKE2sp 1T ({mb} MB):    {b2_ms:7.2} ms  ({b2_mbs:6.1} MB/s)  hash={:02x}{:02x}{:02x}{:02x}...",
-        h[0], h[1], h[2], h[3]
-    );
-    println!(
-        "BLAKE2sp 4T ({mb} MB):    {b2p_ms:7.2} ms  ({b2p_mbs:6.1} MB/s)  hash={:02x}{:02x}{:02x}{:02x}...",
-        hp[0], hp[1], hp[2], hp[3]
-    );
+    println!("CRC32 ({mb} MiB):          {crc_ms:7.2} ms  ({crc_mbs:6.1} MiB/s)  hash={c:#010x}");
+    let digest: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    println!("BLAKE2sp 1T ({mb} MiB):    {b2_ms:7.2} ms  ({b2_mbs:6.1} MiB/s)  hash={digest}");
+    println!("BLAKE2sp 4T ({mb} MiB):    {b2p_ms:7.2} ms  ({b2p_mbs:6.1} MiB/s)  hash={digest}");
 }
 
 // Los resultados se publican en orden de archivo. Cada hilo mantiene su

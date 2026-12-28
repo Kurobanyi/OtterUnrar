@@ -1,6 +1,6 @@
 # OtterUnrar
 
-Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust seguro. Por defecto, la opción `accelerated` usa RustCrypto (`aes`, `cbc`, `sha2`) y `crc32fast`. En Linux y macOS ARM64, la configuración de Cargo activa la detección en tiempo de ejecución de las instrucciones AES de ARMv8. Para compilar las implementaciones portables sin dependencias externas, usa `cargo build --release --no-default-features`.
+Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust seguro. Por defecto, la opción `accelerated` usa RustCrypto (`aes`, `cbc`, `sha2`) junto con `crc32fast` y `blake2s_simd`. En Linux y macOS ARM64, la configuración de Cargo activa la detección en tiempo de ejecución de las instrucciones AES de ARMv8. Para compilar las implementaciones portables sin dependencias externas, usa `cargo build --release --no-default-features`.
 
 > **Aviso de licencia (UnRAR `license.txt`, párrafo 2):**
 > UnRAR source code may be used in any software to handle RAR archives without limitations free of charge, but cannot be used to develop RAR (WinRAR) compatible archiver and to re-create RAR compression algorithm, which is proprietary.
@@ -13,7 +13,7 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 - **Hashing (`src/crc32.rs`, `src/blake2s.rs`):** `CRC-32` Slicing-by-16 y `BLAKE2s`/`BLAKE2sp` (serial y paralelo en 4 hilos con `std::thread::scope`).
 - **Criptografía RAR 5.0 (`src/sha256.rs`, `src/aes.rs`, `src/stream.rs`):** `SHA-256`, `HMAC-SHA-256`, `PBKDF2`, `AES-256-CBC` (FIPS 197/180-4) y soporte CLI `-p<contraseña>` tanto para entradas como para cabeceras `-hp` (`psw_check` + `ConvertHashToMAC`).
 - **Criptografía RAR 1.3–4.x (`src/sha1.rs`, `src/crypt_old.rs`, `src/aes.rs`):** cifrados `CRYPT_RAR13`, `CRYPT_RAR15` y `CRYPT_RAR20`, `SHA-1` y AES-128-CBC (2^18 rondas, salt de 8 bytes) para archivos cifrados; soporte CLI `-p<contraseña>` para datos y cabeceras RAR3/4 (`-hp`).
-- **CLI (`src/main.rs`):** `l`, `t`, `x`, `e`, `p` y `bench`, con protección contra *path traversal* (`safe_join`).
+- **CLI (`src/main.rs`):** `lb`, `v`, `l`, `t`, `x`, `e`, `p` y `bench`, con protección contra *path traversal* (`safe_join`).
 
 ## Compatibilidad
 
@@ -21,7 +21,12 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 - El lector de cabeceras antiguas reconoce la firma RAR 1.4, comprueba la suma rotativa de 16 bits y utiliza el descompresor RAR 1.5 para v13. Los nombres OEM se interpretan como UTF-8 con sustitución.
 - RAR3 incluye seis filtros estándar y un intérprete experimental de bytecode histórico. Cada entrada tiene un límite de 25 millones de instrucciones. Se rechazan programas truncados o con checksum incorrecto.
 - Los datos comprimidos y almacenados se leen en bloques de 256 KiB. El lector conserva el estado del cifrado entre bloques y valida las partes intermedias antes de descifrarlas. El consumo total de RAM incluye también diccionarios, modelos PPMd y filtros. Se rechazan diccionarios RAR5 de más de 1 GiB y cabeceras mayores de 2 MiB menos un byte.
-- En `t`, usa `-mt1` a `-mt16` para verificar entradas independientes en paralelo. El valor predeterminado es un hilo. Cada hilo puede requerir un diccionario propio. Si hay entradas sólidas o referencias de copia, la verificación es secuencial. Los resultados siempre se imprimen en orden.
+- `t`, `x` y `e` distribuyen entradas independientes entre los hilos disponibles, con un máximo predeterminado de cuatro. `-mt1` a `-mt64` permiten fijar el máximo. Los diccionarios RAR5 simultáneos se limitan a 1 GiB en conjunto. Los filtros, el modelo PPMd y los búferes consumen memoria adicional.
+- Los archivos sólidos y las referencias de copia conservan el orden. En extracción, los nombres de destino repetidos también se procesan en serie. Los hilos no dividen una entrada individual. `p` escribe secuencialmente.
+- `x` y `e` escriben cada archivo en un temporal del directorio de destino y lo publican después de comprobar el tamaño y los hashes disponibles. Por defecto se reemplazan los archivos existentes. `-o-` conserva los existentes y requiere soporte de enlaces físicos para publicar archivos nuevos. `-o+` permite reemplazarlos. El cambio se aplica por archivo, no al directorio completo.
+- `-n<patrón>` incluye nombres y `-x<patrón>` los excluye. Se admiten `*` y `?`, distinguiendo mayúsculas. Un patrón sin separador se aplica al nombre final. Usa comillas para evitar que el intérprete de comandos expanda los patrones. En `x` y `e` se interpreta el último argumento sin comodines como destino. Usa `-n` para elegir un archivo concreto.
+- `-ad` añade un subdirectorio con el nombre del RAR. `-ep` elimina las rutas. `-idq` y `-inul` silencian confirmaciones. `-p-` desactiva la contraseña. `-y` se acepta para scripts sin interacción.
+- La comparación con UnRAR 7.30 coincidió en 109 de los 110 casos originales y en los dos nuevos archivos de cuatro entradas. Una muestra con un filtro RAR3 truncado se rechaza. Se mantiene la comprobación del bytecode, el tamaño y el CRC.
 - `lb` muestra solo los nombres y `v` equivale a `l`. Usa `--` para cerrar la lista de opciones, `--help` para consultar el uso y `--version` para ver la versión de Cargo.
 
 ## Uso
@@ -32,16 +37,39 @@ cargo build --release
 
 ./target/release/OtterUnrar l archivo.rar
 ./target/release/OtterUnrar t -mt2 archivo.rar
-./target/release/OtterUnrar x archivo.rar destino/
+./target/release/OtterUnrar x -mt4 archivo.rar destino/
+./target/release/OtterUnrar x -o- -ad '-n*.txt' '-xprivado/*' archivo.rar destino/
 ./target/release/OtterUnrar x -pclave archivo.rar destino/
 ./target/release/OtterUnrar bench 256
 ```
 
 ## Binarios
 
-[GitHub Actions](https://github.com/Kurobanyi/unrar-rs/actions/workflows/ci.yml) ejecuta las pruebas con ambas configuraciones y genera binarios optimizados para Linux y macOS (x86-64 y ARM64) y Windows (x86-64). Cada paquete incluye la licencia. Los paquetes de Linux incluyen también la salida de `bench 32`.
+[GitHub Actions](https://github.com/Kurobanyi/unrar-rs/actions/workflows/ci.yml) ejecuta las pruebas con ambas configuraciones y genera binarios optimizados para Linux y macOS (x86-64 y ARM64) y Windows (x86-64). Cada paquete incluye la licencia y los avisos de terceros. Los paquetes de Linux incluyen también la salida de `bench 32`.
 
-## Comparación de archivos reales
+## Hilos y rendimiento en 2 GiB
+
+`bench/scaling.py` compara `t` y `x` con UnRAR 7.30. La prueba usa 16 entradas RAR5 independientes de 128 MiB con bloques repetidos de 2 KiB, método 1 y diccionario de 4 MiB. El RAR ocupa unos 4,4 MiB. La salida es muy compresible y no representa todas las cargas. Equipo Linux x86-64 con cuota de dos CPU. Se alterna el orden y se descarta una ronda de calentamiento. Cada extracción se hace en un directorio nuevo. Se compara cada archivo por nombre y SHA-256 fuera del tiempo medido, sin forzar `fsync`.
+
+Medianas de cinco rondas, en milisegundos.
+
+| Programa | Verificar | Extraer |
+| --- | ---: | ---: |
+| UnRAR 7.30 (automático) | 1.085,30 | 1.410,27 |
+| Rust, 1 hilo | 105,20 | 548,93 |
+| Rust, 2 hilos | 57,83 | 481,34 |
+| Rust, 4 hilos | 53,45 | 372,01 |
+| Rust, 8 hilos | 74,90 | 378,44 |
+
+Con cuatro hilos, la extracción tardó un 32 % menos que con uno. La diferencia entre cuatro y ocho hilos es pequeña frente a la variación de las rondas. Los 16 archivos coincidieron con los de UnRAR en cada extracción.
+
+[Mediciones individuales](bench/scaling-results.txt). Para repetirlas usa un archivo de confianza con nombres únicos, Python 3.11 o posterior y suficiente espacio para una extracción completa.
+
+```bash
+python3 bench/scaling.py multi.rar --reference unrar --runs 5 --threads 1 2 4 8
+```
+
+## Comparación anterior de archivos reales (0.1.0)
 
 `bench/compare.py` requiere Linux y Python 3.11 o posterior. Compara el SHA-256 de la salida de `p` con el de UnRAR. Mide por separado la mediana de cinco ejecuciones de `t` y el pico de memoria residente mediante `VmHWM` en otra ejecución. Para archivos cifrados, lee `RAR_BENCH_PASSWORD` y la pasa a ambas CLI mediante `-p`. Usa solo contraseñas de prueba. Repite `--binary` para comparar varias compilaciones.
 
@@ -66,13 +94,13 @@ Medianas de cinco ejecuciones después de una de calentamiento, alternando el or
 
 ### Memoria, 256 MiB
 
-Se usa la misma secuencia determinista que en la tabla histórica. Se desactiva la ruta SSE de BLAKE2sp en la prueba C++ para conservar la referencia escalar. Rust usa las opciones predeterminadas, incluida la aceleración de CRC32. Los resultados miden esas configuraciones concretas. El CRC32 y los 32 bytes de BLAKE2sp coinciden entre C++ y Rust, tanto con uno como con cuatro hilos.
+Se usa la misma secuencia determinista que en la tabla histórica. Se desactiva la ruta SSE de BLAKE2sp en la prueba C++ para conservar la referencia escalar. Rust usa las opciones predeterminadas, incluida la aceleración de CRC32 y BLAKE2sp SIMD en un hilo. La prueba de cuatro hilos usa la implementación portable. Son algoritmos de ejecución distintos, por lo que estas filas no aíslan el efecto del número de hilos. Los resultados miden esas configuraciones concretas. El CRC32 y los 32 bytes de BLAKE2sp coinciden entre C++ y Rust, tanto con uno como con cuatro hilos.
 
 | Prueba | C++ `-O3` | Rust `release` LTO | C++ / Rust |
 | --- | ---: | ---: | ---: |
-| CRC-32 (`0xde01d3c0`) | 89,16 ms (2.871,2 MiB/s) | 10,87 ms (23.551,1 MiB/s) | 8,20× |
-| BLAKE2sp 1T (`e702f029…`) | 1.251,56 ms (204,5 MiB/s) | 692,45 ms (369,7 MiB/s) | 1,81× |
-| BLAKE2sp 4T (`e702f029…`) | 643,51 ms (397,8 MiB/s) | 476,92 ms (536,8 MiB/s) | 1,35× |
+| CRC-32 (`0xde01d3c0`) | 89,16 ms (2.871,2 MiB/s) | 9,80 ms (26.122,4 MiB/s) | 9,10× |
+| BLAKE2sp 1T (`e702f029…`) | 1.136,88 ms (225,2 MiB/s) | 93,37 ms (2.741,8 MiB/s) | 12,18× |
+| BLAKE2sp 4T (`e702f029…`) | 595,60 ms (429,8 MiB/s) | 340,80 ms (751,2 MiB/s) | 1,75× |
 
 ### CLI, 128 MiB almacenados sin compresión
 
@@ -80,8 +108,8 @@ Se usó `store.rar` con un archivo de 128 MiB, método 0, CRC32 `bdc5a683`. El a
 
 | Operación | C++ `-O3` | Rust `release` LTO | C++ / Rust |
 | --- | ---: | ---: | ---: |
-| `t` verificar | 34,34 ms (3.727,1 MiB/s) | 12,63 ms (10.138,5 MiB/s) | 2,72× |
-| `x` extraer | 53,36 ms (2.398,8 MiB/s) | 34,10 ms (3.753,2 MiB/s) | 1,56× |
+| `t` verificar | 33,58 ms (3.812,3 MiB/s) | 11,65 ms (10.990,8 MiB/s) | 2,88× |
+| `x` extraer | 48,66 ms (2.630,3 MiB/s) | 28,59 ms (4.477,6 MiB/s) | 1,70× |
 
 Para repetirlo con Python 3.11 o posterior, usa un directorio limpio con la revisión C++ indicada y un RAR sin compresión con un único archivo de 128 MiB.
 

@@ -81,6 +81,10 @@ pub struct PackedReader<'a> {
 }
 
 impl<T> Entry<T> {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.segments.iter().map(|s| s.path.as_ref())
+    }
+
     pub fn reader(&self) -> PackedReader<'_> {
         PackedReader {
             transform: None,

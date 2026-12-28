@@ -1,6 +1,6 @@
 [package]
 name = "OtterUnrar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Port progresivo a Rust puro del descompresor UnRAR 7.2.4 (solo lectura/descompresión, sin compresión RAR)."
 license-file = "LICENSE"
@@ -17,9 +17,10 @@ strip = "symbols"
 
 [features]
 default = ["accelerated"]
-accelerated = ["dep:aes", "dep:cbc", "dep:crc32fast", "dep:sha2"]
+accelerated = ["dep:blake2s_simd", "dep:aes", "dep:cbc", "dep:crc32fast", "dep:sha2"]
 
 [dependencies]
+blake2s_simd = { version = "1.0.5", optional = true }
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", optional = true }
 crc32fast = { version = "1.5", optional = true }

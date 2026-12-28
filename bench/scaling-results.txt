@@ -1,0 +1,11 @@
+unrar t -inul 1085.3 ms [1085.3, 1088.68, 972.0, 1133.35, 1023.21]
+target/release/OtterUnrar t -mt1 105.2 ms [101.45, 105.2, 101.91, 111.61, 143.33]
+target/release/OtterUnrar t -mt2 57.83 ms [95.09, 61.26, 52.34, 57.83, 55.46]
+target/release/OtterUnrar t -mt4 53.45 ms [63.04, 61.94, 53.45, 47.52, 42.93]
+target/release/OtterUnrar t -mt8 74.9 ms [74.9, 58.11, 81.12, 64.61, 92.27]
+unrar x -inul 1410.27 ms [1299.14, 1270.91, 1410.27, 1417.34, 1731.55]
+target/release/OtterUnrar x -mt1 548.93 ms [419.54, 544.91, 753.81, 551.92, 548.93]
+target/release/OtterUnrar x -mt2 481.34 ms [682.52, 420.8, 511.45, 481.34, 440.19]
+target/release/OtterUnrar x -mt4 372.01 ms [346.64, 347.39, 439.97, 372.01, 458.37]
+target/release/OtterUnrar x -mt8 378.44 ms [731.65, 378.44, 358.65, 370.99, 382.95]
+16 files verified by SHA-256

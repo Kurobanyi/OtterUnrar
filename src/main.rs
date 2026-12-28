@@ -8,6 +8,7 @@ mod bit_input;
 mod blake2s;
 mod crc32;
 mod crypt_old;
+mod extract;
 mod headers5;
 mod headers_old;
 mod ppmd;
@@ -22,7 +23,7 @@ mod vint;
 mod volumes;
 
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -47,7 +48,13 @@ fn safe_join(base: &Path, entry_name: &str) -> Option<PathBuf> {
     let normalized = entry_name.replace('\\', "/");
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                #[cfg(windows)]
+                if part.to_string_lossy().contains(':') {
+                    return None;
+                }
+                out.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
@@ -315,7 +322,9 @@ fn detect_format(file: &mut File) -> Result<u8, String> {
 
 fn print_usage() {
     eprintln!("OtterUnrar {} — UnRAR 7.2.4", env!("CARGO_PKG_VERSION"));
-    eprintln!("  lb lista nombres, v lista detalles, -mtN usa de 1 a 16 hilos en t, -- termina las opciones");
+    eprintln!("  lb lista nombres, v lista detalles, -- termina las opciones");
+    eprintln!("  -mt1 a -mt64 para t/x/e, -o- omitir existentes, -o+ sobrescribir, -ep sin rutas, -ad subdirectorio");
+    eprintln!("  -n<patrón> incluir, -x<patrón> excluir, -idq ocultar confirmaciones");
     eprintln!("Uso:");
     eprintln!("  OtterUnrar l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
     eprintln!(
@@ -373,34 +382,46 @@ fn run_bench(mb: usize) {
 
 // Los resultados se publican en orden de archivo. Cada hilo mantiene su
 // propio diccionario y búfer. Los grupos sólidos se asignan a un solo hilo.
-fn verify_entries<T: Sync, S: Default, R: Send>(
+fn run_entries<T: Sync, S: Default, R: Send>(
     entries: &[T],
     threads: usize,
     verify: impl Fn(&T, &mut S, &mut [u8]) -> R + Sync,
 ) -> Vec<R> {
     let workers = threads.min(entries.len()).max(1);
-    let run = |worker| {
+    if workers == 1 {
         let mut state = S::default();
         let mut buf = vec![0; STREAM_BUF_SIZE];
-        entries
+        return entries
             .iter()
-            .skip(worker)
-            .step_by(workers)
             .map(|e| verify(e, &mut state, &mut buf))
-            .collect::<Vec<_>>()
-    };
-    if workers == 1 {
-        return run(0);
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers).map(|i| scope.spawn(move || run(i))).collect();
-        let mut results: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().unwrap().into_iter())
             .collect();
-        (0..entries.len())
-            .map(|i| results[i % workers].next().unwrap())
-            .collect()
+    }
+    // Un índice por trabajo evita que una entrada grande bloquee a las demás.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut state = S::default();
+        let mut buf = vec![0; STREAM_BUF_SIZE];
+        let mut completed = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(entry) = entries.get(i) else { break };
+            completed.push((i, verify(entry, &mut state, &mut buf)));
+        }
+        completed
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+            .collect();
+        let mut results: Vec<_> = (0..entries.len()).map(|_| None).collect();
+        for (i, value) in run()
+            .into_iter()
+            .chain(handles.into_iter().flat_map(|h| h.join().unwrap()))
+        {
+            results[i] = Some(value);
+        }
+        results.into_iter().map(Option::unwrap).collect()
     })
 }
 
@@ -436,24 +457,52 @@ fn main() {
 
     let mut password: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
-    let mut threads = 1usize;
+    let mut threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let mut opts = extract::Options {
+        flat: cmd == "e",
+        ..Default::default()
+    };
+    let mut subdir = false;
     let mut options = true;
     for a in &raw_args[2..] {
         if !options {
             positional.push(a.clone());
         } else if a == "--" {
             options = false;
+        } else if a == "-o-" {
+            opts.skip_existing = true;
+        } else if a == "-o+" {
+            opts.skip_existing = false;
+        } else if a == "-y" {
+            continue;
+        } else if a == "-ep" {
+            opts.flat = true;
+        } else if a == "-ad" {
+            subdir = true;
+        } else if a == "-idq" || a == "-inul" {
+            opts.quiet = true;
+        } else if let Some(m) = a.strip_prefix("-x") {
+            opts.exclude.push(m.into());
+        } else if let Some(m) = a.strip_prefix("-n") {
+            opts.include.push(m.into());
         } else if let Some(n) = a.strip_prefix("-mt") {
             threads = n
                 .parse()
                 .ok()
-                .filter(|v| (1..=16).contains(v))
+                .filter(|v| (1..=64).contains(v))
                 .unwrap_or_else(|| {
-                    eprintln!("Use -mt1 a -mt16");
+                    eprintln!("Use -mt1 a -mt64");
                     std::process::exit(1)
                 });
+        } else if a == "-p-" {
+            password = None;
         } else if let Some(p) = a.strip_prefix("-p") {
             password = Some(p.to_string());
+        } else if a.starts_with('-') {
+            eprintln!("Opción desconocida: {a}");
+            std::process::exit(1);
         } else {
             positional.push(a.clone());
         }
@@ -465,7 +514,20 @@ fn main() {
     }
 
     let archive_path = &positional[0];
-    let dest_arg = positional.get(1).map(String::as_str);
+    let mut dest = PathBuf::from(".");
+    let mut masks = &positional[1..];
+    if matches!(cmd, "x" | "e") {
+        if let Some(last) = masks.last().filter(|a| !a.contains(['*', '?'])) {
+            dest = PathBuf::from(last);
+            masks = &masks[..masks.len() - 1];
+        }
+        if subdir {
+            if let Some(stem) = Path::new(archive_path).file_stem() {
+                dest.push(stem);
+            }
+        }
+    }
+    opts.include.extend_from_slice(masks);
     let pwd_ref = password.as_deref();
     let mut file = match File::open(archive_path) {
         Ok(f) => f,
@@ -483,7 +545,7 @@ fn main() {
         }
     };
 
-    let mut stream_buf = if cmd == "t" {
+    let mut stream_buf = if cmd != "p" {
         Vec::new()
     } else {
         vec![0u8; STREAM_BUF_SIZE]
@@ -497,9 +559,15 @@ fn main() {
                 std::process::exit(3);
             }
         };
+        if !opts.include.is_empty() && !archive.iter().any(|e| opts.selected(&e.name)) {
+            std::process::exit(10);
+        }
         match cmd {
             "lb" => {
                 for e in &archive {
+                    if !opts.selected(&e.name) {
+                        continue;
+                    }
                     println!("{}", e.name);
                 }
             }
@@ -509,6 +577,9 @@ fn main() {
                     "Tamaño", "Comprim.", "Método", "CRC32"
                 );
                 for e in &archive {
+                    if !opts.selected(&e.name) {
+                        continue;
+                    }
                     let kind = if e.is_dir { "DIR" } else { "FILE" };
                     let method = format!("m{}/v{}/{}", e.method, e.unp_ver, kind);
                     println!(
@@ -518,24 +589,30 @@ fn main() {
                 }
             }
             "t" => {
-                if archive.iter().any(|e| e.is_solid) {
+                let dependent = archive.iter().any(|e| e.is_solid);
+                if dependent {
                     threads = 1;
                 }
-                let results = verify_entries(&archive, threads, |e, (u15, u20, u30), buf| {
-                    if e.is_dir {
+                let results = run_entries(&archive, threads, |e, (u15, u20, u30), buf| {
+                    if e.is_dir || (!dependent && !opts.selected(&e.name)) {
                         return Ok((0, 0));
                     }
                     process_old_entry(e, pwd_ref, u15, u20, u30, buf, |_| {})
                 });
                 let mut failed = 0usize;
                 for (e, result) in archive.iter().zip(results) {
+                    if !dependent && !opts.selected(&e.name) {
+                        continue;
+                    }
                     if e.is_dir {
                         continue;
                     }
                     match result {
                         Ok((written, actual_crc)) => {
                             if actual_crc == e.crc32 && written == e.unpacked_size {
-                                println!("OK      {}", e.name);
+                                if !opts.quiet && opts.selected(&e.name) {
+                                    println!("OK      {}", e.name);
+                                }
                             } else {
                                 failed += 1;
                                 println!("ERROR   {} (crc/size mismatch)", e.name);
@@ -550,92 +627,44 @@ fn main() {
                 if failed > 0 {
                     std::process::exit(4);
                 }
-                println!("All OK");
+                if !opts.quiet {
+                    println!("All OK");
+                }
             }
             "x" | "e" => {
-                let dest = PathBuf::from(dest_arg.unwrap_or("."));
-                let _ = fs::create_dir_all(&dest);
-                let mut unpacker15 = None;
-                let mut unpacker20 = None;
-                let mut unpacker30 = None;
-                let mut failed = 0usize;
-                for e in &archive {
-                    if e.versioned {
-                        if let Err(err) = process_old_entry(
-                            e,
-                            pwd_ref,
-                            &mut unpacker15,
-                            &mut unpacker20,
-                            &mut unpacker30,
-                            &mut stream_buf,
-                            |_| {},
-                        ) {
-                            eprintln!("ERROR   {} ({err})", e.name);
-                            failed += 1;
-                        }
-                        continue;
-                    }
-                    let target = if cmd == "x" {
-                        safe_join(&dest, &e.name)
-                    } else {
-                        let normalized = e.name.replace('\\', "/");
-                        Path::new(&normalized).file_name().map(|n| dest.join(n))
-                    };
-                    let Some(target_path) = target else {
-                        failed += 1;
-                        continue;
-                    };
-                    if e.is_dir {
-                        let _ = fs::create_dir_all(&target_path);
-                        continue;
-                    }
-                    if let Some(parent) = target_path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let mut out = match File::create(&target_path) {
-                        Ok(f) => io::BufWriter::with_capacity(1024 * 1024, f),
-                        Err(err) => {
-                            eprintln!("ERROR   {} ({err})", e.name);
-                            failed += 1;
-                            continue;
-                        }
-                    };
-                    let mut werr = None;
-                    let res = process_old_entry(
-                        e,
-                        pwd_ref,
-                        &mut unpacker15,
-                        &mut unpacker20,
-                        &mut unpacker30,
-                        &mut stream_buf,
-                        |chunk| {
-                            if werr.is_none() {
-                                if let Err(err) = out.write_all(chunk) {
-                                    werr = Some(err);
-                                }
-                            }
-                        },
-                    );
-                    if let Err(err) = out.flush() {
-                        werr = Some(err);
-                    }
-                    match (res, werr) {
-                        (Ok((written, actual_crc)), None)
-                            if actual_crc == e.crc32 && written == e.unpacked_size => {}
-                        (Err(err), _) => {
-                            failed += 1;
-                            eprintln!("ERROR   {} ({err})", e.name);
-                        }
-                        _ => {
-                            failed += 1;
-                            eprintln!("ERROR   {} (crc/write mismatch)", e.name);
-                        }
-                    }
+                if let Err(err) = opts.protect(&archive) {
+                    eprintln!("Error de volumen: {err}");
+                    std::process::exit(2);
                 }
-                if failed > 0 {
+                let items: Vec<_> = archive
+                    .iter()
+                    .map(|e| extract::Item {
+                        name: &e.name,
+                        dir: e.is_dir,
+                        versioned: e.versioned,
+                    })
+                    .collect();
+                if let Err(e) = extract::extract(
+                    &items,
+                    &dest,
+                    &opts,
+                    threads,
+                    archive.iter().any(|e| e.is_solid),
+                    |i, (u15, u20, u30), buf, sink| {
+                        let e = &archive[i];
+                        let (size, crc) = process_old_entry(e, pwd_ref, u15, u20, u30, buf, sink)?;
+                        if size != e.unpacked_size || crc != e.crc32 {
+                            return Err("CRC o tamaño incorrecto".into());
+                        }
+                        Ok(())
+                    },
+                ) {
+                    eprintln!("ERROR   {e}");
                     std::process::exit(4);
                 }
-                println!("All OK");
+                if !opts.quiet {
+                    println!("All OK");
+                }
             }
             "p" => {
                 let stdout = io::stdout();
@@ -643,8 +672,13 @@ fn main() {
                 let mut unpacker15 = None;
                 let mut unpacker20 = None;
                 let mut unpacker30 = None;
+                let dependent = archive.iter().any(|e| e.is_solid);
                 for e in &archive {
                     if e.is_dir {
+                        continue;
+                    }
+                    let selected = !e.versioned && opts.selected(&e.name);
+                    if !dependent && !selected {
                         continue;
                     }
                     let mut write_error = None;
@@ -656,7 +690,7 @@ fn main() {
                         &mut unpacker30,
                         &mut stream_buf,
                         |chunk| {
-                            if !e.versioned && write_error.is_none() {
+                            if selected && write_error.is_none() {
                                 write_error = handle.write_all(chunk).err();
                             }
                         },
@@ -695,9 +729,23 @@ fn main() {
         }
     };
 
+    if !opts.include.is_empty() && !archive.iter().any(|e| opts.selected(&e.name)) {
+        std::process::exit(10);
+    }
+    let max_window = archive
+        .iter()
+        .filter(|e| e.method != 0)
+        .map(|e| e.dict_size.next_power_of_two())
+        .max()
+        .unwrap_or(1);
+    // Limitar los diccionarios simultáneos a 1 GiB.
+    threads = threads.min(((1usize << 30) / max_window).max(1));
     match cmd {
         "lb" => {
             for e in &archive {
+                if !opts.selected(&e.name) {
+                    continue;
+                }
                 println!("{}", e.name);
             }
         }
@@ -707,6 +755,9 @@ fn main() {
                 "Tamaño", "Comprim.", "Método", "CRC32"
             );
             for e in &archive {
+                if !opts.selected(&e.name) {
+                    continue;
+                }
                 let crc_s = e
                     .crc32
                     .map(|c| format!("{c:08X}"))
@@ -720,11 +771,12 @@ fn main() {
             }
         }
         "t" => {
-            if archive.iter().any(|e| e.is_solid || e.copy_of.is_some()) {
+            let dependent = archive.iter().any(|e| e.is_solid || e.copy_of.is_some());
+            if dependent {
                 threads = 1;
             }
-            let results = verify_entries(&archive, threads, |e, decoder, buf| {
-                if e.is_dir || e.copy_of.is_some() {
+            let results = run_entries(&archive, threads, |e, decoder, buf| {
+                if e.is_dir || e.copy_of.is_some() || (!dependent && !opts.selected(&e.name)) {
                     return Ok((0, 0, None));
                 }
                 process_rar5_entry(e, pwd_ref, decoder, buf, |_| {})
@@ -732,6 +784,9 @@ fn main() {
             let mut failed = 0usize;
             let mut verified = std::collections::HashMap::new();
             for (e, result) in archive.iter().zip(results) {
+                if !dependent && !opts.selected(&e.name) {
+                    continue;
+                }
                 if e.is_dir {
                     continue;
                 }
@@ -753,7 +808,9 @@ fn main() {
                         };
                         if crc_ok && blake_ok && written == e.unpacked_size {
                             verified.insert(e.name.clone(), written);
-                            println!("OK      {}", e.name);
+                            if !opts.quiet && opts.selected(&e.name) {
+                                println!("OK      {}", e.name);
+                            }
                         } else {
                             failed += 1;
                             println!(
@@ -771,114 +828,70 @@ fn main() {
             if failed > 0 {
                 std::process::exit(4);
             }
-            println!("All OK");
+            if !opts.quiet {
+                println!("All OK");
+            }
         }
         "x" | "e" => {
-            let dest = PathBuf::from(dest_arg.unwrap_or("."));
-            if let Err(err) = fs::create_dir_all(&dest) {
-                eprintln!("No se pudo crear '{}': {err}", dest.display());
+            if let Err(err) = opts.protect(&archive) {
+                eprintln!("Error de volumen: {err}");
                 std::process::exit(2);
             }
-            let mut unpacker = None;
-            let mut failed = 0usize;
-            for (index, e) in archive.iter().enumerate() {
-                if e.versioned {
-                    if let Err(err) =
-                        process_rar5_entry(e, pwd_ref, &mut unpacker, &mut stream_buf, |_| {})
+            let items: Vec<_> = archive
+                .iter()
+                .map(|e| extract::Item {
+                    name: &e.name,
+                    dir: e.is_dir,
+                    versioned: e.versioned,
+                })
+                .collect();
+            if let Err(e) = extract::extract(
+                &items,
+                &dest,
+                &opts,
+                threads,
+                archive.iter().any(|e| e.is_solid || e.copy_of.is_some()),
+                |i, unpacker, buf, sink| {
+                    let e = &archive[i];
+                    let mut replay = None;
+                    let (source, decoder) = if let Some(name) = &e.copy_of {
+                        (
+                            copy_source(
+                                &archive[..i],
+                                name,
+                                e.unpacked_size,
+                                pwd_ref,
+                                buf,
+                                &mut replay,
+                            )?,
+                            &mut replay,
+                        )
+                    } else {
+                        (e, unpacker)
+                    };
+                    let (size, crc, hash) =
+                        process_rar5_entry(source, pwd_ref, decoder, buf, sink)?;
+                    if size != e.unpacked_size
+                        || source.crc32.is_some_and(|v| v != crc)
+                        || source.blake2sp.is_some_and(|v| Some(v) != hash)
                     {
-                        eprintln!("ERROR   {} ({err})", e.name);
-                        failed += 1;
+                        return Err("CRC, hash o tamaño incorrecto".into());
                     }
-                    continue;
-                }
-                let target = if cmd == "x" {
-                    safe_join(&dest, &e.name)
-                } else {
-                    let normalized = e.name.replace('\\', "/");
-                    Path::new(&normalized).file_name().map(|n| dest.join(n))
-                };
-                let Some(target_path) = target else {
-                    eprintln!("OMITIDO (ruta insegura): {}", e.name);
-                    failed += 1;
-                    continue;
-                };
-                if e.is_dir {
-                    let _ = fs::create_dir_all(&target_path);
-                    continue;
-                }
-                if let Some(parent) = target_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let mut replay = None;
-                let (source, decoder) = if let Some(name) = &e.copy_of {
-                    match copy_source(
-                        &archive[..index],
-                        name,
-                        e.unpacked_size,
-                        pwd_ref,
-                        &mut stream_buf,
-                        &mut replay,
-                    ) {
-                        Ok(source) => (source, &mut replay),
-                        Err(err) => {
-                            eprintln!("ERROR   {} ({err})", e.name);
-                            failed += 1;
-                            continue;
-                        }
-                    }
-                } else {
-                    (e, &mut unpacker)
-                };
-                let mut out = match File::create(&target_path) {
-                    Ok(f) => io::BufWriter::with_capacity(1024 * 1024, f),
-                    Err(err) => {
-                        eprintln!("ERROR   {} ({err})", e.name);
-                        failed += 1;
-                        continue;
-                    }
-                };
-                let mut write_err = None;
-                let res = process_rar5_entry(source, pwd_ref, decoder, &mut stream_buf, |chunk| {
-                    if write_err.is_none() {
-                        if let Err(err) = out.write_all(chunk) {
-                            write_err = Some(err);
-                        }
-                    }
-                });
-                if let Err(err) = out.flush() {
-                    write_err = Some(err);
-                }
-                match (res, write_err) {
-                    (Ok((written, actual_crc, actual_blake)), None) => {
-                        let crc_ok = source.crc32.map(|c| c == actual_crc).unwrap_or(true);
-                        let blake_ok = match (source.blake2sp, actual_blake) {
-                            (Some(exp), Some(act)) => exp == act,
-                            _ => true,
-                        };
-                        if !(crc_ok && blake_ok && written == e.unpacked_size) {
-                            failed += 1;
-                            eprintln!("ERROR CRC/HASH: {}", e.name);
-                        }
-                    }
-                    (Err(err), _) => {
-                        failed += 1;
-                        eprintln!("ERROR   {} ({err})", e.name);
-                    }
-                    (_, Some(err)) => {
-                        failed += 1;
-                        eprintln!("ERROR   {} ({err})", e.name);
-                    }
-                }
-            }
-            if failed > 0 {
+                    Ok(())
+                },
+            ) {
+                eprintln!("ERROR   {e}");
                 std::process::exit(4);
             }
-            println!("All OK");
+            if !opts.quiet {
+                println!("All OK");
+            }
         }
         "p" => {
             let stdout = io::stdout();
             let mut handle = io::BufWriter::new(stdout.lock());
             let mut unpacker = None;
+            let dependent = archive.iter().any(|e| e.is_solid);
             for e in &archive {
                 if e.is_dir {
                     continue;
@@ -886,10 +899,14 @@ fn main() {
                 if e.copy_of.is_some() {
                     continue;
                 }
+                let selected = !e.versioned && opts.selected(&e.name);
+                if !dependent && !selected {
+                    continue;
+                }
                 let mut write_error = None;
                 let result =
                     process_rar5_entry(e, pwd_ref, &mut unpacker, &mut stream_buf, |chunk| {
-                        if !e.versioned && write_error.is_none() {
+                        if selected && write_error.is_none() {
                             write_error = handle.write_all(chunk).err();
                         }
                     });

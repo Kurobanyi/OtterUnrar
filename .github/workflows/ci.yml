@@ -18,7 +18,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo check --locked
       - run: cargo test --locked
       - run: cargo test --locked --no-default-features
@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          cp LICENSE dist/
+          cp LICENSE THIRD-PARTY-NOTICES.txt dist/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/OtterUnrar.exe dist/
           else
@@ -42,7 +42,7 @@ jobs:
           fi
           if [[ -f benchmark.txt ]]; then cp benchmark.txt dist/; fi
           tar -czf OtterUnrar-$RUNNER_OS-$RUNNER_ARCH.tar.gz -C dist .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: OtterUnrar-${{ runner.os }}-${{ runner.arch }}
           path: OtterUnrar-*.tar.gz

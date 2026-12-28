@@ -1102,21 +1102,29 @@ impl ModelPpm {
     fn decode_symbol1(&mut self, ctx: u32) -> bool {
         self.coder.scale = self.ctx_summ_freq(ctx) as u32;
         let stats = self.ctx_stats(ctx);
-        let mut p = stats;
+        let num_stats = self.ctx_num_stats(ctx) as usize;
+        if !(2..=256).contains(&num_stats) {
+            return false;
+        }
+        let Some(states) = self
+            .sa
+            .heap
+            .get(stats as usize..stats as usize + 6 * num_stats)
+        else {
+            return false;
+        };
         let count = self.coder.get_current_count();
         if count >= self.coder.scale {
             return false;
         }
-        let mut hi_cnt = self.r_state(p).freq as u32;
+        let mut hi_cnt = states[1] as u32;
         if count < hi_cnt {
             self.coder.high_count = hi_cnt;
             self.prev_success = u8::from(2 * hi_cnt > self.coder.scale);
             self.run_length += self.prev_success as i32;
-            let mut st = self.r_state(p);
             let new_freq = hi_cnt + 4;
-            st.freq = new_freq as u8;
-            self.w_state(p, st);
-            self.found_state = p;
+            self.sa.heap[stats as usize + 1] = new_freq as u8;
+            self.found_state = stats;
             let sf = self.ctx_summ_freq(ctx).wrapping_add(4);
             self.set_ctx_summ_freq(ctx, sf);
             if new_freq > MAX_FREQ as u32 {
@@ -1128,37 +1136,25 @@ impl ModelPpm {
             return false;
         }
         self.prev_success = 0;
-        let num_stats = self.ctx_num_stats(ctx) as i32;
-        let mut i = num_stats - 1;
-        loop {
-            p += 6;
-            hi_cnt += self.r_state(p).freq as u32;
+        for (i, state) in states.chunks_exact(6).enumerate().skip(1) {
+            let low = hi_cnt;
+            hi_cnt += state[1] as u32;
             if hi_cnt > count {
-                break;
-            }
-            i -= 1;
-            if i == 0 {
-                let fs_sym = self.r_state(self.found_state).symbol;
-                self.hi_bits_flag = self.hb2flag[fs_sym as usize];
-                self.coder.low_count = hi_cnt;
-                let sym = self.r_state(p).symbol;
-                self.char_mask[sym as usize] = self.esc_count;
-                self.num_masked = num_stats;
-                let mut k = num_stats - 1;
-                self.found_state = NULL_OFF;
-                while k > 0 {
-                    p -= 6;
-                    let s = self.r_state(p).symbol;
-                    self.char_mask[s as usize] = self.esc_count;
-                    k -= 1;
-                }
-                self.coder.high_count = self.coder.scale;
+                self.coder.high_count = hi_cnt;
+                self.coder.low_count = low;
+                self.update1(ctx, stats + (6 * i) as u32);
                 return true;
             }
         }
-        self.coder.high_count = hi_cnt;
-        self.coder.low_count = hi_cnt - (self.r_state(p).freq as u32);
-        self.update1(ctx, p);
+        let sym = self.r_state(self.found_state).symbol;
+        self.hi_bits_flag = self.hb2flag[sym as usize];
+        self.coder.low_count = hi_cnt;
+        self.num_masked = num_stats as i32;
+        self.found_state = NULL_OFF;
+        for state in states.chunks_exact(6) {
+            self.char_mask[state[0] as usize] = self.esc_count;
+        }
+        self.coder.high_count = self.coder.scale;
         true
     }
 
@@ -1326,8 +1322,9 @@ impl ModelPpm {
             }
             self.coder.decode();
         }
-        let symbol = self.r_state(self.found_state).symbol;
-        let succ = self.r_state(self.found_state).successor;
+        let state = self.r_state(self.found_state);
+        let symbol = state.symbol;
+        let succ = state.successor;
         if self.order_fall == 0 && succ > self.sa.p_text {
             self.min_ctx = succ;
             self.max_ctx = succ;

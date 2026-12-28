@@ -81,7 +81,8 @@ impl Blake2sState {
         let mut m = [0u32; 16];
         for (i, word) in m.iter_mut().enumerate() {
             let off = i * 4;
-            *word = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+            *word =
+                u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
         }
 
         let mut v = [0u32; 16];
@@ -96,7 +97,16 @@ impl Blake2sState {
         v[15] = self.f[1] ^ IV[7];
 
         #[inline(always)]
-        fn g(m: &[u32; 16], s: &[usize; 16], i: usize, v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        fn g(
+            m: &[u32; 16],
+            s: &[usize; 16],
+            i: usize,
+            v: &mut [u32; 16],
+            a: usize,
+            b: usize,
+            c: usize,
+            d: usize,
+        ) {
             v[a] = v[a].wrapping_add(v[b]).wrapping_add(m[s[2 * i]]);
             v[d] = (v[d] ^ v[a]).rotate_right(16);
             v[c] = v[c].wrapping_add(v[d]);
@@ -137,7 +147,8 @@ impl Blake2sState {
                     b
                 };
                 self.compress(&block);
-                self.buf.copy_within(BLAKE2S_BLOCKBYTES..2 * BLAKE2S_BLOCKBYTES, 0);
+                self.buf
+                    .copy_within(BLAKE2S_BLOCKBYTES..2 * BLAKE2S_BLOCKBYTES, 0);
                 self.buflen -= BLAKE2S_BLOCKBYTES;
                 input = &input[fill..];
             } else {
@@ -158,7 +169,8 @@ impl Blake2sState {
             };
             self.compress(&block);
             self.buflen -= BLAKE2S_BLOCKBYTES;
-            self.buf.copy_within(BLAKE2S_BLOCKBYTES..BLAKE2S_BLOCKBYTES + self.buflen, 0);
+            self.buf
+                .copy_within(BLAKE2S_BLOCKBYTES..BLAKE2S_BLOCKBYTES + self.buflen, 0);
         }
         self.increment_counter(self.buflen as u32);
         self.set_lastblock();
@@ -177,6 +189,7 @@ impl Blake2sState {
     }
 }
 
+#[cfg(not(feature = "accelerated"))]
 pub struct Blake2sp {
     root: Blake2sState,
     leaves: [Blake2sState; PARALLELISM_DEGREE],
@@ -184,12 +197,14 @@ pub struct Blake2sp {
     buflen: usize,
 }
 
+#[cfg(not(feature = "accelerated"))]
 impl Default for Blake2sp {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(feature = "accelerated"))]
 impl Blake2sp {
     pub fn new() -> Self {
         let mut root = Blake2sState::new_param(0, 1);
@@ -249,6 +264,22 @@ impl Blake2sp {
     }
 }
 
+#[cfg(feature = "accelerated")]
+pub struct Blake2sp(blake2s_simd::blake2sp::State);
+
+#[cfg(feature = "accelerated")]
+impl Blake2sp {
+    pub fn new() -> Self {
+        Self(blake2s_simd::blake2sp::State::new())
+    }
+    pub fn update(&mut self, input: &[u8]) {
+        self.0.update(input);
+    }
+    pub fn finalize(self) -> [u8; 32] {
+        *self.0.finalize().as_array()
+    }
+}
+
 pub fn blake2sp(data: &[u8]) -> [u8; BLAKE2S_OUTBYTES] {
     let mut h = Blake2sp::new();
     h.update(data);
@@ -266,32 +297,33 @@ pub fn blake2sp_parallel(data: &[u8]) -> [u8; BLAKE2S_OUTBYTES] {
     let full = &data[..full_len];
     let tail = &data[full_len..];
 
-    let mut leaves: [Blake2sState; PARALLELISM_DEGREE] =
-        std::array::from_fn(|i| Blake2sState::new_param(i as u32, 0));
-    leaves[PARALLELISM_DEGREE - 1].last_node = true;
-
-    std::thread::scope(|scope| {
-        let mut rest: &mut [Blake2sState] = &mut leaves;
-        for group in 0..4usize {
-            let (pair, rem) = rest.split_at_mut(2);
-            rest = rem;
+    // Cada hilo conserva dos hojas privadas para evitar compartir líneas de caché.
+    // El último bloque se reserva para aplicar las marcas de finalización.
+    let leaves = std::thread::scope(|scope| {
+        let workers: [_; 4] = std::array::from_fn(|group| {
             scope.spawn(move || {
-                let mut offset = 0usize;
-                while offset < full_len {
-                    let s0 = offset + (group * 2) * BLAKE2S_BLOCKBYTES;
-                    let s1 = offset + (group * 2 + 1) * BLAKE2S_BLOCKBYTES;
-                    pair[0].update(&full[s0..s0 + BLAKE2S_BLOCKBYTES]);
-                    pair[1].update(&full[s1..s1 + BLAKE2S_BLOCKBYTES]);
-                    offset += STRIDE;
+                let mut pair: [_; 2] =
+                    std::array::from_fn(|j| Blake2sState::new_param((group * 2 + j) as u32, 0));
+                for stripe in full[..full_len - STRIDE].chunks_exact(STRIDE) {
+                    for (j, leaf) in pair.iter_mut().enumerate() {
+                        let start = (group * 2 + j) * BLAKE2S_BLOCKBYTES;
+                        leaf.increment_counter(BLAKE2S_BLOCKBYTES as u32);
+                        leaf.compress(&stripe[start..start + BLAKE2S_BLOCKBYTES]);
+                    }
                 }
-            });
-        }
+                pair
+            })
+        });
+        workers.map(|h| h.join().unwrap())
     });
 
     let mut root = Blake2sState::new_param(0, 1);
     root.last_node = true;
-    for (i, mut leaf) in leaves.into_iter().enumerate() {
+    for (i, mut leaf) in leaves.into_iter().flatten().enumerate() {
         let start = i * BLAKE2S_BLOCKBYTES;
+        leaf.last_node = i == PARALLELISM_DEGREE - 1;
+        let end = full_len - STRIDE + start;
+        leaf.update(&full[end..end + BLAKE2S_BLOCKBYTES]);
         if tail.len() > start {
             let left = (tail.len() - start).min(BLAKE2S_BLOCKBYTES);
             leaf.update(&tail[start..start + left]);

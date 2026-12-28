@@ -44,6 +44,8 @@ pub struct StreamEntry {
     pub algo_version: u8,
     pub method: u8,
     pub dict_size: usize,
+    pub window_size: usize,
+    pub probe: bool,
     pub extra_dist: bool,
     pub unpacked_size: u64,
     pub packed_size: u64,
@@ -52,6 +54,12 @@ pub struct StreamEntry {
     #[allow(dead_code)]
     pub mtime: Option<u64>,
     pub data_offset: u64,
+}
+
+impl StreamEntry {
+    pub fn starts_group(&self) -> bool {
+        !self.is_dir && self.method != 0 && !self.is_solid && self.copy_of.is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -321,8 +329,8 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
 
                 let (dict_size, entry_solid, method, algo_version, extra_dist) =
                     decode_dict_size(comp_info);
-                if method != 0 && dict_size > (1 << 30) {
-                    return Err("Diccionario RAR5 superior al límite de 1 GiB".into());
+                if method != 0 && dict_size as u64 > (64u64 << 30) {
+                    return Err("Diccionario RAR fuera de rango".into());
                 }
 
                 let mut is_encrypted = false;
@@ -456,6 +464,8 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                     algo_version,
                     method,
                     dict_size,
+                    window_size: dict_size,
+                    probe: false,
                     extra_dist,
                     unpacked_size,
                     packed_size: data_size,

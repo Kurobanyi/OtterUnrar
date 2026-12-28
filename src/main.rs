@@ -95,6 +95,33 @@ fn copy_stored(
     Ok(())
 }
 
+// En datos muy repetitivos, un segundo recorrido de los códigos cuesta
+// menos que escribir decenas de MiB de historial que no se vuelven a leer.
+// El presupuesto por trabajador se calcula antes de repartir las entradas.
+fn plan_windows(entries: &mut [Entry<StreamEntry>], limit: Option<u64>) {
+    let solid = entries.iter().any(|e| e.is_solid);
+    let budget = limit.unwrap_or(1 << 30).clamp(1, 1 << 30) as usize;
+    for e in entries {
+        if e.method == 0 {
+            continue;
+        }
+        let size = e
+            .dict_size
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX);
+        let probe = !solid
+            && size >= 16 << 20
+            && e.packed_size <= 4 << 20
+            && e.unpacked_size >= e.packed_size * 64;
+        e.header.probe = probe;
+        e.header.window_size = if probe {
+            size.min(budget).max(0x20000)
+        } else {
+            size
+        };
+    }
+}
+
 fn process_rar5_entry(
     entry: &Entry<StreamEntry>,
     password: Option<&str>,
@@ -151,15 +178,43 @@ fn process_rar5_entry(
     if entry.method == 0 {
         copy_stored(&mut reader, stream_buf, entry.unpacked_size, &mut sink)?;
     } else {
-        if !entry.is_solid
-            && unpacker
-                .as_ref()
-                .is_some_and(|u| u.win_size < entry.dict_size)
-        {
+        // Conservar exactamente los mismos bytes para ambos recorridos,
+        // incluso si el origen está cifrado o repartido en varios volúmenes.
+        let mut packed = Vec::new();
+        let (window, mut input) = if entry.probe {
+            let n = entry.packed_size as usize;
+            let bytes = if n <= stream_buf.len() {
+                &mut stream_buf[..n]
+            } else {
+                packed.resize(n, 0);
+                packed.as_mut_slice()
+            };
+            reader.read_exact(bytes).map_err(|e| e.to_string())?;
+            let measured = Unpacker50::measure_window(
+                &mut bit_input::BitInput::new(bytes),
+                entry.unpacked_size,
+                entry.extra_dist,
+            )
+            .unwrap_or(entry.dict_size);
+            limits::check_time()?;
+            let needed = measured.checked_next_power_of_two().unwrap_or(usize::MAX);
+            if needed > entry.window_size && entry.window_size < 1 << 30 {
+                return Err(limits::exceeded("Diccionario superior al límite -limm").into());
+            }
+            (needed, bit_input::BitInput::new(bytes))
+        } else {
+            (
+                entry.window_size,
+                bit_input::BitInput::packed(&mut reader, entry.packed_size, stream_buf)?,
+            )
+        };
+        if window > 1 << 30 {
+            return Err("La ventana necesaria supera 1 GiB".into());
+        }
+        if !entry.is_solid && unpacker.as_ref().is_some_and(|u| u.win_size < window) {
             *unpacker = None;
         }
-        let decoder = unpacker.get_or_insert_with(|| Unpacker50::new(entry.dict_size));
-        let mut input = bit_input::BitInput::packed(&mut reader, entry.packed_size, stream_buf)?;
+        let decoder = unpacker.get_or_insert_with(|| Unpacker50::new(window));
         let result = decoder.unpack_entry(
             &mut input,
             entry.unpacked_size,
@@ -436,9 +491,20 @@ fn run_bench(mb: usize) {
 fn run_entries<T: Sync, S: Default, R: Send>(
     entries: &[T],
     threads: usize,
+    starts_group: impl Fn(&T) -> bool,
     verify: impl Fn(&T, &mut S, &mut [u8]) -> R + Sync,
 ) -> Vec<R> {
-    let workers = threads.min(entries.len()).max(1);
+    // Cada intervalo empieza con un reinicio de diccionario. Las entradas
+    // almacenadas y los directorios no rompen una cadena sólida.
+    let mut groups = Vec::new();
+    if threads > 1 {
+        for (i, entry) in entries.iter().enumerate() {
+            if i == 0 || starts_group(entry) {
+                groups.push(i);
+            }
+        }
+    }
+    let workers = threads.min(groups.len()).max(1);
     if workers == 1 {
         let mut state = S::default();
         let mut buf = vec![0; STREAM_BUF_SIZE];
@@ -456,8 +522,11 @@ fn run_entries<T: Sync, S: Default, R: Send>(
         let mut completed = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(entry) = entries.get(i) else { break };
-            completed.push((i, verify(entry, &mut state, &mut buf)));
+            let Some(&start) = groups.get(i) else { break };
+            let end = groups.get(i + 1).copied().unwrap_or(entries.len());
+            for j in start..end {
+                completed.push((j, verify(&entries[j], &mut state, &mut buf)));
+            }
         }
         completed
     };
@@ -600,13 +669,19 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 if dependent {
                     threads = 1;
                 }
-                let results = run_entries(&archive, threads, |e, (u15, u20, u30), buf| {
-                    if e.is_dir || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
-                    {
-                        return Ok((0, 0));
-                    }
-                    process_old_entry(e, pwd_ref, u15, u20, u30, buf, |_| {})
-                });
+                let results = run_entries(
+                    &archive,
+                    threads,
+                    |_| true,
+                    |e, (u15, u20, u30), buf| {
+                        if e.is_dir
+                            || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
+                        {
+                            return Ok((0, 0));
+                        }
+                        process_old_entry(e, pwd_ref, u15, u20, u30, buf, |_| {})
+                    },
+                );
                 let mut failed = 0usize;
                 for (e, result) in archive.iter().zip(results) {
                     if !dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime) {
@@ -732,13 +807,14 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
         }
     };
 
+    plan_windows(&mut archive, opts.memory_limit);
     if let Some(code) = cli::prepare(cmd, &mut archive, &opts, &mut threads, silent, stderr) {
         return code;
     }
     let max_window = archive
         .iter()
         .filter(|e| e.method != 0)
-        .map(|e| e.dict_size.next_power_of_two())
+        .map(|e| e.window_size)
         .max()
         .unwrap_or(1);
     // Limitar los diccionarios simultáneos a 1 GiB.
@@ -749,18 +825,20 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
             // los datos. Solo el diccionario sólido exige decodificar en serie.
             let solid = archive.iter().any(|e| e.is_solid);
             let dependent = solid || archive.iter().any(|e| e.copy_of.is_some());
-            if solid {
-                threads = 1;
-            }
-            let results = run_entries(&archive, threads, |e, decoder, buf| {
-                if e.is_dir
-                    || e.copy_of.is_some()
-                    || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
-                {
-                    return Ok((0, 0, None));
-                }
-                process_rar5_entry(e, pwd_ref, decoder, buf, |_| {})
-            });
+            let results = run_entries(
+                &archive,
+                threads,
+                |e| !solid || e.starts_group(),
+                |e, decoder, buf| {
+                    if e.is_dir
+                        || e.copy_of.is_some()
+                        || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
+                    {
+                        return Ok((0, 0, None));
+                    }
+                    process_rar5_entry(e, pwd_ref, decoder, buf, |_| {})
+                },
+            );
             let mut failed = 0usize;
             let mut verified = std::collections::HashMap::new();
             for (e, result) in archive.iter().zip(results) {

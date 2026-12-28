@@ -353,3 +353,22 @@ fn reads_sfx_prefix_across_buffer_boundary() {
         assert_eq!(actual.stdout, expected.stdout);
     }
 }
+
+#[test]
+fn solid_groups_replay_only_archived_data_for_filtered_files() {
+    let serial = Temp::new();
+    let parallel = Temp::new();
+    let archive = "testdata/rar5_groups.rar";
+    assert!(serial.run(&["x", "-mt1", archive]).status.success());
+    assert!(parallel
+        .run(&["x", "-mt4", "-n1.txt", "-n3.txt", "-n5.txt", archive])
+        .status
+        .success());
+    assert_eq!(fs::read_dir(&parallel.0).unwrap().count(), 3);
+    for name in ["1.txt", "3.txt", "5.txt"] {
+        assert_eq!(
+            fs::read(serial.0.join(name)).unwrap(),
+            fs::read(parallel.0.join(name)).unwrap()
+        );
+    }
+}

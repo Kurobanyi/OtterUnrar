@@ -463,13 +463,9 @@ impl Unpacker30 {
                 return;
             }
         }
-        while length > 0 {
-            let b = self.window[src_ptr & self.win_mask];
-            self.window[self.unp_ptr] = b;
-            src_ptr = src_ptr.wrapping_add(1);
-            self.unp_ptr = (self.unp_ptr + 1) & self.win_mask;
-            length -= 1;
-        }
+        self.unp_ptr = crate::unpack50::copy_wrapped(
+            &mut self.window, self.unp_ptr, src_ptr, distance, length,
+        );
     }
 
     fn add_filter(&mut self, flags: u8, code: &[u8]) -> Result<(), &'static str> {
@@ -1029,6 +1025,26 @@ impl Unpacker30 {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn overlapping_copies_at_dictionary_boundary() {
+        let mut decoder = Unpacker30::new(0x80000);
+        let size = decoder.win_size;
+        decoder.first_win_done = true;
+        for start in [1, 1024, size - 17] {
+            for distance in [1, 2, 9, 17, 211, size - 10, size] {
+                let mut expected: Vec<u8> = (0..size).map(|i| (i * 13 + i / 253) as u8).collect();
+                decoder.window.copy_from_slice(&expected);
+                decoder.unp_ptr = start;
+                for i in 0..260 {
+                    expected[(start + i) % size] = expected[(start + size + i - distance) % size];
+                }
+                decoder.copy_string(260, distance);
+                assert_eq!(decoder.unp_ptr, (start + 260) % size);
+                assert!(decoder.window == expected);
+            }
+        }
+    }
 
     fn apply(kind: u8, mut data: Vec<u8>, offset: u64) -> Vec<u8> {
         let filter = UnpackFilter30 {

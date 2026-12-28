@@ -125,6 +125,7 @@ pub struct Item<'a> {
     pub size: u64,
     pub mtime: Option<u64>,
     pub dir: bool,
+    pub starts_group: bool,
     pub versioned: bool,
 }
 
@@ -232,9 +233,7 @@ pub fn extract<S: Default>(
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let base = dest.canonicalize().map_err(|e| e.to_string())?;
     let mut seen = HashSet::new();
-    if dependent {
-        threads = 1;
-    }
+
     let mut jobs = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     for (i, item) in items.iter().enumerate() {
@@ -342,23 +341,28 @@ pub fn extract<S: Default>(
         let mut budget = limit;
         for (i, target) in &jobs {
             if target.is_some() {
-                budget = budget
-                    .checked_sub(items[*i].size)
-                    .ok_or_else(|| crate::limits::exceeded("Se excede el límite de escritura -limd"))?;
+                budget = budget.checked_sub(items[*i].size).ok_or_else(|| {
+                    crate::limits::exceeded("Se excede el límite de escritura -limd")
+                })?;
             }
         }
     }
     for path in directories {
         directory(&base, &path).map_err(|e| e.to_string())?;
     }
-    let results = run_entries(&jobs, threads, |(i, path), state, buf| {
-        let process = |sink: &mut dyn FnMut(&[u8])| decode(*i, state, buf, sink);
-        match path {
-            Some(path) => output(path, *i, options, &items[*i], process),
-            None => decode(*i, state, buf, &mut |_| {}),
-        }
-        .map_err(|e| format!("{} ({e})", items[*i].name))
-    });
+    let results = run_entries(
+        &jobs,
+        threads,
+        |(i, _)| !dependent || items[*i].starts_group,
+        |(i, path), state, buf| {
+            let process = |sink: &mut dyn FnMut(&[u8])| decode(*i, state, buf, sink);
+            match path {
+                Some(path) => output(path, *i, options, &items[*i], process),
+                None => decode(*i, state, buf, &mut |_| {}),
+            }
+            .map_err(|e| format!("{} ({e})", items[*i].name))
+        },
+    );
     for result in results {
         result?;
     }

@@ -401,6 +401,22 @@ mod tests {
     }
 
     #[test]
+    fn byte_filter_preserves_adjacent_bytes_on_reuse() {
+        // MOV.B [R0], 0x42 seguido de RET.
+        let mut filter = program("0 0000 1 010000 00 01000010 101110");
+        for offset in [0, 1, 2] {
+            let mut data = vec![0x77; 3];
+            let mut regs = [0; 7];
+            regs[0] = offset;
+            let mut budget = 2;
+            filter.execute(&mut data, regs, 0, &[], &mut budget).unwrap();
+            let mut expected = vec![0x77; 3];
+            expected[offset as usize] = 0x42;
+            assert_eq!(data, expected);
+        }
+    }
+
+    #[test]
     fn looping_filter_exhausts_budget() {
         let mut filter = program("0 100000 00 000000");
         let mut budget = 8;

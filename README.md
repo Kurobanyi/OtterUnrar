@@ -21,9 +21,9 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 - Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `OtterUnrar x ejemplo.part01.rar`.
 - El lector de cabeceras antiguas reconoce la firma RAR 1.4, comprueba la suma rotativa de 16 bits y utiliza el descompresor RAR 1.5 para v13. Los nombres OEM se interpretan como UTF-8 con sustitución.
 - RAR3 incluye seis filtros estándar y un intérprete experimental de bytecode histórico. Cada entrada tiene un límite de 25 millones de instrucciones. Se rechazan programas truncados o con checksum incorrecto.
-- Los datos comprimidos y almacenados se leen en bloques de 256 KiB. El lector conserva el estado del cifrado entre bloques y valida las partes intermedias antes de descifrarlas. El consumo total de RAM incluye también diccionarios, modelos PPMd y filtros. Se rechazan diccionarios RAR5 de más de 1 GiB y cabeceras mayores de 2 MiB menos un byte.
+- Los datos comprimidos y almacenados se leen en bloques de 256 KiB. El lector conserva el estado del cifrado entre bloques y valida las partes intermedias antes de descifrarlas. El consumo total de RAM incluye también diccionarios, modelos PPMd y filtros. Se aceptan diccionarios declarados de hasta 64 GiB en equipos de 64 bits. La ventana efectiva sigue limitada a 1 GiB y las cabeceras a 2 MiB menos un byte.
 - `t`, `x` y `e` distribuyen entradas independientes entre los hilos disponibles, con un máximo predeterminado de cuatro. `-mt1` a `-mt64` permiten fijar el máximo. Los diccionarios RAR5 simultáneos se limitan a 1 GiB en conjunto. Los filtros, el modelo PPMd y los búferes consumen memoria adicional.
-- Los archivos sólidos conservan el orden. Las referencias de copia y los enlaces físicos RAR5 a archivos previos se extraen como copias independientes, incluso si el original queda fuera de la selección. Se leen los datos del RAR sin abrir el destino indicado por el enlace. En archivos no sólidos se pueden procesar en paralelo. En extracción, los nombres de destino repetidos también se procesan en serie. Los hilos no dividen una entrada individual. `p` escribe secuencialmente.
+- Cada grupo sólido conserva el orden. En RAR5 y RAR7, los grupos independientes se reparten entre trabajadores cuando una entrada comprimida reinicia el diccionario. RAR3 sólido sigue en serie. Las referencias de copia y los enlaces físicos RAR5 a archivos previos se extraen como copias independientes, incluso si el original queda fuera de la selección. Se leen los datos del RAR sin abrir el destino indicado por el enlace. En archivos no sólidos se pueden procesar en paralelo. En extracción, los nombres de destino repetidos también se procesan en serie. Los hilos no dividen una entrada individual. `p` escribe secuencialmente.
 - `x` y `e` escriben cada archivo en un temporal del directorio de destino y lo publican después de comprobar el tamaño y los hashes disponibles. Por defecto se reemplazan los archivos existentes. `-o-` conserva los existentes y requiere soporte de enlaces físicos para publicar archivos nuevos. `-o+` permite reemplazarlos. El cambio se aplica por archivo, no al directorio completo.
 - `-n<patrón>` incluye nombres y `-x<patrón>` los excluye. Se admiten `*` y `?`, distinguiendo mayúsculas. Un patrón sin separador se aplica al nombre final. Usa comillas para evitar que el intérprete de comandos expanda los patrones. En `x` y `e` se interpreta el último argumento sin comodines como destino. Usa `-n` para elegir un archivo concreto.
 - `-ad` añade un subdirectorio con el nombre del RAR. `-ep` elimina las rutas. `-idq` y `-inul` silencian confirmaciones. `-p-` desactiva la contraseña. `-y` se acepta para scripts sin interacción.
@@ -75,6 +75,25 @@ La compatibilidad de opciones es parcial. No se han implementado, entre otras, l
 ## Binarios
 
 [GitHub Actions](https://github.com/Kurobanyi/unrar-rs/actions/workflows/ci.yml) ejecuta las pruebas con ambas configuraciones y genera binarios optimizados para Linux y macOS (x86-64 y ARM64) y Windows (x86-64). Cada paquete incluye la licencia y los avisos de terceros. Los paquetes de Linux incluyen también la salida de `bench 32`.
+
+## Ventana adaptativa y grupos sólidos
+
+Para archivos RAR5 y RAR7 sin dependencias sólidas, el lector evalúa las entradas con ventana de al menos 16 MiB, hasta 4 MiB comprimidos y expansión de al menos 64 veces. Guarda los bytes comprimidos, descifrados cuando corresponde, y recorre los códigos para calcular la distancia máxima de copia antes de descomprimir. Si hay filtros o el cálculo falla, usa el tamaño declarado. La salida se valida como en el recorrido normal. `-limm` cuenta los diccionarios, no el búfer de entrada ni el resto del proceso.
+
+En la muestra `rar7-md6g.rar` de Junrar, con diccionario declarado de 6 GiB, `t -limm128k` validó el CRC y `p -limm128k` devolvió 4 563 402 752 bytes. Se comprobó que todos eran cero. Este caso no demuestra soporte para distancias reales de 6 GiB.
+
+Medianas en Linux x86-64 con cuota de dos CPU frente a `8809232`. Los dos RAR de 128 MiB repiten un bloque de 2 KiB y declaran 32 MiB de diccionario. El pico de RAM se midió por separado con `VmHWM`. [Mediciones y hashes](bench/adaptive-results.txt).
+
+| Carga | Operación | Anterior | Actual | RAM anterior / actual |
+| --- | --- | ---: | ---: | ---: |
+| 128 MiB | Verificar | 29,08 ms | 9,79 ms | 34,0 / 2,2 MiB |
+| 128 MiB cifrados | Verificar | 39,37 ms | 21,78 ms | 34,0 / 2,1 MiB |
+| Registros JSON | Verificar | 113,48 ms | 116,90 ms | 6,1 / 5,9 MiB |
+| Palabras repetidas | Verificar | 111,32 ms | 96,99 ms | 6,0 / 6,1 MiB |
+| 128 MiB | Extraer | 55,61 ms | 42,46 ms | — |
+| Cuatro grupos sólidos | Extraer | 63,61 ms | 37,72 ms | — |
+
+Se usaron 11 rondas de `bench/compare.py` para la verificación. La extracción se midió con `bench/scaling.py`, nueve rondas con un hilo para la entrada individual y siete con cuatro hilos para los grupos sólidos. La carga sólida contiene ocho archivos de 32 MiB con el mismo patrón de 2 KiB, archivados con RAR 7.30 y `-s2 -ds -md4m -m1`. Los hashes SHA-256 coincidieron con UnRAR 7.30. El tiempo de JSON aumentó un 3 % en esta medición.
 
 ## RAR5 con texto y archivos pequeños
 

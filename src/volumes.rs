@@ -58,7 +58,7 @@ impl PackedHash {
 }
 
 pub struct Entry<T> {
-    header: T,
+    pub(crate) header: T,
     segments: Vec<Segment>,
 }
 

@@ -1,0 +1,35 @@
+Verificación, 11 rondas
+lz.rar e9bcf08b6348f46b09aebdeec17920e21fc0c744a05386c9b1bd91d50cf52b75
+  UnRAR-7.30  86.03 ms  39.2 MiB
+  8809232  29.08 ms  34.0 MiB
+  target/release/OtterUnrar  9.79 ms  2.2 MiB
+locked.rar e9bcf08b6348f46b09aebdeec17920e21fc0c744a05386c9b1bd91d50cf52b75
+  UnRAR-7.30  165.34 ms  39.2 MiB
+  8809232  39.37 ms  34.0 MiB
+  target/release/OtterUnrar  21.78 ms  2.1 MiB
+logs04.rar 19e7708ab28a264b9a7d09c9bc09b2f71be6a001cdf7625889a82132f4f39131
+  UnRAR-7.30  132.47 ms  12.2 MiB
+  8809232  113.48 ms  6.1 MiB
+  target/release/OtterUnrar  116.90 ms  5.9 MiB
+words04.rar 1712cbfe9a3c7dc7a8718704a1c3b0e763f76cc27a4f6cd277f27959296e9f5a
+  UnRAR-7.30  128.86 ms  12.4 MiB
+  8809232  111.32 ms  6.0 MiB
+  target/release/OtterUnrar  96.99 ms  6.1 MiB
+
+Entrada individual, 9 rondas
+UnRAR-7.30 t -inul 92.71 ms [112.49, 92.71, 99.28, 89.78, 80.35, 82.0, 89.24, 126.03, 100.61]
+8809232 t -mt1 31.51 ms [31.51, 85.08, 26.98, 24.57, 69.34, 31.52, 24.66, 26.97, 40.61]
+target/release/OtterUnrar t -mt1 8.99 ms [8.99, 10.4, 7.62, 8.47, 7.62, 8.47, 11.1, 9.47, 9.04]
+UnRAR-7.30 x -inul 113.53 ms [113.53, 114.59, 137.21, 112.34, 114.34, 243.83, 103.87, 102.7, 107.45]
+8809232 x -mt1 55.61 ms [55.66, 80.35, 55.61, 42.41, 42.65, 69.96, 45.05, 52.75, 70.25]
+target/release/OtterUnrar x -mt1 42.46 ms [37.33, 32.71, 176.71, 61.81, 42.46, 150.72, 39.74, 37.58, 103.87]
+1 files verified by SHA-256
+
+Cuatro grupos sólidos, 7 rondas
+UnRAR-7.30 t -inul 142.18 ms [148.77, 150.58, 142.18, 141.01, 137.33, 141.83, 147.83]
+8809232 t -mt4 17.49 ms [26.61, 18.17, 21.58, 16.71, 15.81, 17.49, 15.46]
+target/release/OtterUnrar t -mt4 15.56 ms [13.2, 15.16, 19.93, 15.75, 19.85, 13.81, 15.56]
+UnRAR-7.30 x -inul 188.83 ms [188.83, 269.58, 192.34, 230.2, 184.99, 171.76, 173.11]
+8809232 x -mt4 63.61 ms [76.52, 63.61, 57.47, 48.24, 64.24, 95.47, 52.97]
+target/release/OtterUnrar x -mt4 37.72 ms [38.96, 36.3, 35.19, 55.92, 37.06, 40.83, 37.72]
+8 files verified by SHA-256

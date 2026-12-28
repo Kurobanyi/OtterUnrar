@@ -482,6 +482,39 @@ fn copy_fixed<const N: usize>(window: &mut [u8], src: usize, dst: usize) {
     window[dst..dst + N].copy_from_slice(&chunk);
 }
 
+// Cuando una coincidencia cruza el borde, copiar hasta el final de
+// cualquiera de los dos tramos. Nunca leer datos que aún no se generaron.
+pub(crate) fn copy_wrapped(
+    window: &mut [u8],
+    mut dst: usize,
+    mut src: usize,
+    distance: usize,
+    mut remaining: usize,
+) -> usize {
+    let mask = window.len() - 1;
+    while remaining != 0 {
+        let n = remaining.min(window.len() - dst).min(window.len() - src);
+        if distance == 1 {
+            let value = window[src];
+            window[dst..dst + n].fill(value);
+        } else if distance >= n {
+            window.copy_within(src..src + n, dst);
+        } else if distance > 0 {
+            window.copy_within(src..src + distance, dst);
+            let mut done = distance;
+            while done < n {
+                let count = done.min(n - done);
+                window.copy_within(dst..dst + count, dst + done);
+                done += count;
+            }
+        }
+        remaining -= n;
+        src = (src + n) & mask;
+        dst = (dst + n) & mask;
+    }
+    dst
+}
+
 /// Descompresor RAR 5.0/7.0 reutilizable (permite archivos sólidos).
 pub struct Unpacker50 {
     window: Vec<u8>,
@@ -611,12 +644,7 @@ impl Unpacker50 {
                 }
             }
         } else {
-            while length > 0 {
-                self.window[self.unp_ptr] = self.window[self.wrap_up(src_ptr)];
-                src_ptr += 1;
-                self.unp_ptr = self.wrap_up(self.unp_ptr + 1);
-                length -= 1;
-            }
+            self.unp_ptr = copy_wrapped(&mut self.window, self.unp_ptr, src_ptr, distance, length);
         }
     }
 
@@ -727,12 +755,38 @@ impl Unpacker50 {
         }
     }
 
+    // Los códigos de longitud y distancia no dependen de los bytes copiados.
+    // Para entradas independientes muy comprimidas podemos recorrerlos sin
+    // construir la salida. Si hay filtros se conserva el diccionario original.
+    pub fn measure_window(
+        input: &mut BitInput<'_>,
+        size: u64,
+        extra: bool,
+    ) -> Result<usize, &'static str> {
+        let mut probe = Self::new(0x20000);
+        let mut farthest = 0;
+        probe.decode::<true>(input, size, false, extra, &mut farthest, |_| {})?;
+        Ok(farthest.max(0x20000))
+    }
+
     pub fn unpack_entry(
+        &mut self,
+        inp: &mut BitInput<'_>,
+        size: u64,
+        solid: bool,
+        extra: bool,
+        out: impl FnMut(&[u8]),
+    ) -> Result<(), &'static str> {
+        self.decode::<false>(inp, size, solid, extra, &mut 0, out)
+    }
+
+    fn decode<const PROBE: bool>(
         &mut self,
         mut inp: &mut BitInput<'_>,
         unpacked_size: u64,
         solid: bool,
         extra_dist: bool,
+        farthest: &mut usize,
         mut out: impl FnMut(&[u8]),
     ) -> Result<(), &'static str> {
         if !solid {
@@ -863,12 +917,24 @@ impl Unpacker50 {
                         }
                     }
                 }
+                if PROBE {
+                    *farthest = (*farthest).max(distance);
+                } else if distance > self.win_size {
+                    return Err("Distancia superior al diccionario RAR5");
+                }
                 self.insert_old_dist(distance);
                 self.last_length = length;
-                self.copy_string(length, distance);
+                if PROBE {
+                    self.unp_ptr += length;
+                } else {
+                    self.copy_string(length, distance);
+                }
                 continue;
             }
             if main_slot == 256 {
+                if PROBE {
+                    return Err("El filtro requiere la ventana original");
+                }
                 inp.addbits(codes.used);
                 let mut flt = read_filter(&mut inp);
                 if self.filters.len() >= MAX_UNPACK_FILTERS {
@@ -888,7 +954,11 @@ impl Unpacker50 {
                 inp.addbits(codes.used);
                 if self.last_length != 0 {
                     let dist = self.old_dist[0];
-                    self.copy_string(self.last_length, dist);
+                    if PROBE {
+                        self.unp_ptr += self.last_length;
+                    } else {
+                        self.copy_string(self.last_length, dist);
+                    }
                 }
                 continue;
             }
@@ -903,7 +973,11 @@ impl Unpacker50 {
             let length = codes.length(length_slot);
             inp.addbits(codes.used);
             self.last_length = length;
-            self.copy_string(length, distance);
+            if PROBE {
+                self.unp_ptr += length;
+            } else {
+                self.copy_string(length, distance);
+            }
         }
 
         self.flush_buf(&mut out);

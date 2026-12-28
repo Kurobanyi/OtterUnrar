@@ -101,14 +101,14 @@ pub(crate) fn decode_dict_size(comp_info: u64) -> (usize, bool, u8, u8, bool) {
     let dict_fract = (comp_info >> 15) & 0x1F;
     let rar5_compat = (comp_info & 0x0010_0000) != 0;
 
-    let base = 0x20000usize.checked_shl(dict_bits as u32).unwrap_or(0x1000_0000);
+    let base = 0x20000u64 << dict_bits;
     let dict_size = if algo >= 1 && !rar5_compat {
-        base + (base / 32).saturating_mul(dict_fract as usize)
+        base + (base / 32) * dict_fract
     } else {
         base
     };
     let extra_dist = algo >= 1 && !rar5_compat;
-    (dict_size.max(0x20000), is_solid, method, algo, extra_dist)
+    (usize::try_from(dict_size).unwrap_or(usize::MAX), is_solid, method, algo, extra_dist)
 }
 
 #[allow(dead_code)]
@@ -274,4 +274,12 @@ pub fn parse_rar5(buf: &[u8]) -> Result<Archive<'_>, ParseError> {
         is_solid,
         has_encrypted_headers,
     })
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn fractional_rar7_dictionary_is_not_truncated() {
+    let (size, _, _, _, extra) = decode_dict_size(1 | (15 << 10) | (16 << 15));
+    assert!(extra);
+    assert_eq!(size, 6usize << 30);
 }

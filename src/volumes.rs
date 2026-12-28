@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn cbc_preserves_chaining_across_parts_and_reads() {
         let path = std::env::temp_dir().join(format!("unrar-cbc-{}.bin", std::process::id()));
-        let mut data: Vec<u8> = (0..64).collect();
+        let mut data: Vec<u8> = (0..131104).map(|i| (i * 31) as u8).collect();
         std::fs::write(&path, &data).unwrap();
         let part = |offset, size| Segment {
             path: Arc::from(path.as_path()),
@@ -449,14 +449,14 @@ mod tests {
         };
         let entry = Entry {
             header: (),
-            segments: vec![part(0, 9), part(9, 55)],
+            segments: vec![part(0, 9), part(9, 65534), part(65543, 65561)],
         };
         let mut reader = entry.reader();
         let aes = crate::aes::Aes256::new(&[1; 32]);
         aes.decrypt_cbc(&[2; 16], &mut data);
         reader.cbc([2; 16], move |iv, bytes| aes.decrypt_cbc(iv, bytes));
-        let mut actual = [0; 64];
-        for chunk in actual.chunks_mut(32) {
+        let mut actual = vec![0; data.len()];
+        for chunk in actual.chunks_mut(65536) {
             reader.read_exact(chunk).unwrap();
         }
         assert_eq!(data, actual);

@@ -76,6 +76,20 @@ La compatibilidad de opciones es parcial. No se han implementado, entre otras, l
 
 [GitHub Actions](https://github.com/Kurobanyi/unrar-rs/actions/workflows/ci.yml) ejecuta las pruebas con ambas configuraciones y genera binarios optimizados para Linux y macOS (x86-64 y ARM64) y Windows (x86-64). Cada paquete incluye la licencia y los avisos de terceros. Los paquetes de Linux incluyen también la salida de `bench 32`.
 
+## AES y memoria durante la lectura
+
+La compilación por defecto usa la detección de AES-NI de RustCrypto en x86-64 y conserva su alternativa de software para procesadores sin esas instrucciones. La compilación opcional sin dependencias procesa las cuatro filas de una columna en una palabra de 32 bits. Conserva la caja de sustitución indexada y no ofrece garantías de tiempo constante. Para datos sensibles se recomienda la configuración predeterminada.
+
+En Linux x86-64 con AES-NI, `bench 16` dio estas medianas de AES-256-CBC en MiB/s tras una ronda de calentamiento y cinco mediciones alternadas.
+
+| Configuración | Mediana | Mediciones |
+| --- | ---: | --- |
+| Portable en `8a813c4` | 26,4 | 26,2 / 24,2 / 27,0 / 26,4 / 26,5 |
+| Portable por columnas | 58,4 | 58,4 / 57,3 / 62,1 / 61,6 / 54,4 |
+| RustCrypto con AES-NI | 4164,4 | 3229,0 / 4394,1 / 4169,9 / 2559,7 / 4164,4 |
+
+Se mantuvieron los bloques de 256 KiB para lectura en flujo. Al verificar 128 MiB almacenados y cifrados en cinco volúmenes con `bench/compare.py`, la mediana de nueve rondas pasó de 63,47 ms con 256 KiB a 69,84 ms al probar 64 KiB. El pico de RAM muestreado pasó de 2,0 a 1,8 MiB. UnRAR 7.30 empleó 179,44 ms y 6,8 MiB. Las tres salidas coincidieron por SHA-256. Los valores de RAM corresponden a ese archivo concreto y se midieron por separado con `VmHWM`.
+
 ## Ventana adaptativa y grupos sólidos
 
 Para archivos RAR5 y RAR7 sin dependencias sólidas, el lector evalúa las entradas con ventana de al menos 16 MiB, hasta 4 MiB comprimidos y expansión de al menos 64 veces. Guarda los bytes comprimidos, descifrados cuando corresponde, y recorre los códigos para calcular la distancia máxima de copia antes de descomprimir. Si hay filtros o el cálculo falla, usa el tamaño declarado. La salida se valida como en el recorrido normal. `-limm` cuenta los diccionarios, no el búfer de entrada ni el resto del proceso.

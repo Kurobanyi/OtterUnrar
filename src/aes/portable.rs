@@ -39,26 +39,43 @@ const INV_SBOX: [u8; 256] = build_inv_sbox();
 // AES-256 solo necesita Rcon[0..=6]; AES-128 necesita hasta Rcon[9] (0x1b, 0x36).
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-#[inline]
-fn xtime(x: u8) -> u8 {
-    (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 }
+// Las cuatro filas de una columna se procesan en paralelo. Se
+// enmascaran los bits altos para impedir acarreos entre bytes.
+#[inline(always)]
+fn xtime4(x: u32) -> u32 {
+    ((x & 0x7f7f_7f7f) << 1) ^ (((x >> 7) & 0x0101_0101) * 0x1b)
 }
 
-#[inline]
-fn inverse_mix_columns(block: &mut [u8; 16]) {
-    for column in block.chunks_exact_mut(4) {
-        let opposite_even = xtime(xtime(column[0] ^ column[2]));
-        let opposite_odd = xtime(xtime(column[1] ^ column[3]));
-        let a = column[0] ^ opposite_even;
-        let b = column[1] ^ opposite_odd;
-        let c = column[2] ^ opposite_even;
-        let d = column[3] ^ opposite_odd;
-        let parity = a ^ b ^ c ^ d;
-        column[0] = a ^ parity ^ xtime(a ^ b);
-        column[1] = b ^ parity ^ xtime(b ^ c);
-        column[2] = c ^ parity ^ xtime(c ^ d);
-        column[3] = d ^ parity ^ xtime(d ^ a);
+#[inline(always)]
+fn inverse_mix(x: u32) -> u32 {
+    let y = x ^ xtime4(xtime4(x ^ x.rotate_right(16)));
+    let pair = y ^ y.rotate_right(8);
+    y ^ pair ^ pair.rotate_right(16) ^ xtime4(pair)
+}
+
+#[inline(always)]
+fn inverse_round<const MIX: bool>(block: &mut [u8; 16], key: &[u8; 16]) {
+    let t = *block;
+    for i in [0, 4, 8, 12] {
+        let word = u32::from_le_bytes([
+            INV_SBOX[t[i] as usize],
+            INV_SBOX[t[(i + 13) & 15] as usize],
+            INV_SBOX[t[(i + 10) & 15] as usize],
+            INV_SBOX[t[(i + 7) & 15] as usize],
+        ]) ^ u32::from_le_bytes(key[i..i + 4].try_into().unwrap());
+        let result = if MIX { inverse_mix(word) } else { word };
+        block[i..i + 4].copy_from_slice(&result.to_le_bytes());
     }
+}
+
+fn decrypt<const N: usize>(block: &mut [u8; 16], keys: &[[u8; 16]; N]) {
+    for (byte, key) in block.iter_mut().zip(keys[N - 1]) {
+        *byte ^= key;
+    }
+    for key in keys[1..N - 1].iter().rev() {
+        inverse_round::<true>(block, key);
+    }
+    inverse_round::<false>(block, &keys[0]);
 }
 
 #[allow(dead_code)]
@@ -104,55 +121,7 @@ impl Aes256 {
     }
 
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
-        for i in 0..16 {
-            block[i] ^= self.round_keys[14][i];
-        }
-        for r in (1..14).rev() {
-            // InvShiftRows
-            let t = *block;
-            block[1] = t[13];
-            block[5] = t[1];
-            block[9] = t[5];
-            block[13] = t[9];
-            block[2] = t[10];
-            block[6] = t[14];
-            block[10] = t[2];
-            block[14] = t[6];
-            block[3] = t[7];
-            block[7] = t[11];
-            block[11] = t[15];
-            block[15] = t[3];
-            // InvSubBytes
-            for b in block.iter_mut() {
-                *b = INV_SBOX[*b as usize];
-            }
-            // AddRoundKey
-            for i in 0..16 {
-                block[i] ^= self.round_keys[r][i];
-            }
-            // InvMixColumns
-            inverse_mix_columns(block);
-        }
-        // Final round
-        let t = *block;
-        block[1] = t[13];
-        block[5] = t[1];
-        block[9] = t[5];
-        block[13] = t[9];
-        block[2] = t[10];
-        block[6] = t[14];
-        block[10] = t[2];
-        block[14] = t[6];
-        block[3] = t[7];
-        block[7] = t[11];
-        block[11] = t[15];
-        block[15] = t[3];
-        for b in block.iter_mut() {
-            *b = INV_SBOX[*b as usize];
-        }
-        for i in 0..16 {
-            block[i] ^= self.round_keys[0][i];
-        }
+        decrypt(block, &self.round_keys);
     }
 
     pub fn decrypt_cbc(&self, iv: &[u8; 16], data: &mut [u8]) {
@@ -207,50 +176,7 @@ impl Aes128 {
     }
 
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
-        for i in 0..16 {
-            block[i] ^= self.round_keys[10][i];
-        }
-        for r in (1..10).rev() {
-            let t = *block;
-            block[1] = t[13];
-            block[5] = t[1];
-            block[9] = t[5];
-            block[13] = t[9];
-            block[2] = t[10];
-            block[6] = t[14];
-            block[10] = t[2];
-            block[14] = t[6];
-            block[3] = t[7];
-            block[7] = t[11];
-            block[11] = t[15];
-            block[15] = t[3];
-            for b in block.iter_mut() {
-                *b = INV_SBOX[*b as usize];
-            }
-            for i in 0..16 {
-                block[i] ^= self.round_keys[r][i];
-            }
-            inverse_mix_columns(block);
-        }
-        let t = *block;
-        block[1] = t[13];
-        block[5] = t[1];
-        block[9] = t[5];
-        block[13] = t[9];
-        block[2] = t[10];
-        block[6] = t[14];
-        block[10] = t[2];
-        block[14] = t[6];
-        block[3] = t[7];
-        block[7] = t[11];
-        block[11] = t[15];
-        block[15] = t[3];
-        for b in block.iter_mut() {
-            *b = INV_SBOX[*b as usize];
-        }
-        for i in 0..16 {
-            block[i] ^= self.round_keys[0][i];
-        }
+        decrypt(block, &self.round_keys);
     }
 
     pub fn decrypt_cbc(&self, iv: &[u8; 16], data: &mut [u8]) {

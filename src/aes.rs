@@ -6,7 +6,7 @@
 // Descifrado AES-128-CBC y AES-256-CBC con selección en tiempo de compilación
 // para archivos cifrados RAR 5.0/7.0 (equivalente a `rijndael.cpp`).
 
-#[cfg(not(feature = "accelerated"))]
+#[cfg(any(test, not(feature = "accelerated")))]
 mod portable;
 #[cfg(not(feature = "accelerated"))]
 pub use portable::{Aes128, Aes256};
@@ -27,7 +27,9 @@ mod accelerated {
                 pub fn decrypt_cbc(&self, iv: &[u8; 16], data: &mut [u8]) {
                     // El formato RAR guarda el tamaño real por separado.
                     let cipher = cbc::Decryptor::inner_iv_init(self.0.clone(), iv.into());
-                    cipher.decrypt_padded_mut::<NoPadding>(data).expect("bloques AES completos");
+                    cipher
+                        .decrypt_padded_mut::<NoPadding>(data)
+                        .expect("bloques AES completos");
                 }
             }
         };
@@ -43,6 +45,30 @@ pub use accelerated::{Aes128, Aes256};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "accelerated")]
+    #[test]
+    fn portable_matches_rustcrypto_across_cbc_chunks() {
+        let iv = [0x92; 16];
+        let input: Vec<u8> = (0..131104usize).map(|i| (i * 77 + i / 127) as u8).collect();
+        macro_rules! compare {
+            ($ty:ident, $key:expr) => {{
+                let mut expected = input.clone();
+                $ty::new(&$key).decrypt_cbc(&iv, &mut expected);
+                let mut actual = input.clone();
+                let cipher = portable::$ty::new(&$key);
+                let mut prev = iv;
+                for chunk in actual.chunks_mut(65536) {
+                    let next = chunk[chunk.len() - 16..].try_into().unwrap();
+                    cipher.decrypt_cbc(&prev, chunk);
+                    prev = next;
+                }
+                assert!(actual == expected);
+            }};
+        }
+        compare!(Aes128, [0x42; 16]);
+        compare!(Aes256, [0x7c; 32]);
+    }
 
     #[test]
     fn fips197_aes128_decrypt_vector() {

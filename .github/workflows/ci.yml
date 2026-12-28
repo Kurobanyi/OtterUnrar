@@ -47,3 +47,44 @@ jobs:
           name: OtterUnrar-${{ runner.os }}-${{ runner.arch }}
           path: OtterUnrar-*.tar.gz
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: OtterUnrar-*
+          path: packages
+          merge-multiple: true
+      - name: Validar versión, paquetes y sumas SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          test -s "releases/$GITHUB_REF_NAME.md"
+          cd packages
+          for platform in Linux-ARM64 Linux-X64 macOS-ARM64 macOS-X64 Windows-X64; do
+            file="OtterUnrar-$platform.tar.gz"
+            test -s "$file"
+            tar -tzf "$file" | grep -Ex '(\./)?OtterUnrar(\.exe)?'
+          done
+          files=(OtterUnrar-*.tar.gz)
+          test "${#files[@]}" = 5
+          sha256sum "${files[@]}" > SHA256SUMS
+      - name: Publicar los cinco binarios del tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "OtterUnrar ${GITHUB_REF_NAME#v}" \
+            --notes-file "releases/$GITHUB_REF_NAME.md" \
+            packages/OtterUnrar-*.tar.gz packages/SHA256SUMS

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Logo de OtterUnrar" width="260">
+</p>
+
 # OtterUnrar
 
 Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust seguro. Por defecto, la opción `accelerated` usa RustCrypto (`aes`, `cbc`, `sha2`) junto con `crc32fast` y `blake2s_simd`. En Linux y macOS ARM64, la configuración de Cargo activa la detección en tiempo de ejecución de las instrucciones AES de ARMv8. Para compilar las implementaciones portables, usa `cargo build --release --no-default-features`. En Windows, ambas configuraciones usan `winsafe` para guardar archivos sin sobrescribir destinos existentes.

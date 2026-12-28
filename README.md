@@ -1,4 +1,4 @@
-# unrar-rs
+# OtterUnrar
 
 Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust seguro. Por defecto, la opción `accelerated` usa RustCrypto (`aes`, `cbc`, `sha2`) y `crc32fast`. En Linux y macOS ARM64, la configuración de Cargo activa la detección en tiempo de ejecución de las instrucciones AES de ARMv8. Para compilar las implementaciones portables sin dependencias externas, usa `cargo build --release --no-default-features`.
 
@@ -17,7 +17,7 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 
 ## Compatibilidad
 
-- Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `unrar-rs x ejemplo.part01.rar`.
+- Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `OtterUnrar x ejemplo.part01.rar`.
 - El lector de cabeceras antiguas reconoce la firma RAR 1.4, comprueba la suma rotativa de 16 bits y utiliza el descompresor RAR 1.5 para v13. Los nombres OEM se interpretan como UTF-8 con sustitución.
 - RAR3 incluye seis filtros estándar y un intérprete experimental de bytecode histórico. Cada entrada tiene un límite de 25 millones de instrucciones. Se rechazan programas truncados o con checksum incorrecto.
 - Los datos comprimidos y almacenados se leen en bloques de 256 KiB. El lector conserva el estado del cifrado entre bloques y valida las partes intermedias antes de descifrarlas. El consumo total de RAM incluye también diccionarios, modelos PPMd y filtros. Se rechazan diccionarios RAR5 de más de 1 GiB y cabeceras mayores de 2 MiB menos un byte.
@@ -30,11 +30,11 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 cargo test
 cargo build --release
 
-./target/release/unrar-rs l archivo.rar
-./target/release/unrar-rs t -mt2 archivo.rar
-./target/release/unrar-rs x archivo.rar destino/
-./target/release/unrar-rs x -pclave archivo.rar destino/
-./target/release/unrar-rs bench 256
+./target/release/OtterUnrar l archivo.rar
+./target/release/OtterUnrar t -mt2 archivo.rar
+./target/release/OtterUnrar x archivo.rar destino/
+./target/release/OtterUnrar x -pclave archivo.rar destino/
+./target/release/OtterUnrar bench 256
 ```
 
 ## Binarios
@@ -46,7 +46,7 @@ cargo build --release
 `bench/compare.py` requiere Linux y Python 3.11 o posterior. Compara el SHA-256 de la salida de `p` con el de UnRAR. Mide por separado la mediana de cinco ejecuciones de `t` y el pico de memoria residente mediante `VmHWM` en otra ejecución. Para archivos cifrados, lee `RAR_BENCH_PASSWORD` y la pasa a ambas CLI mediante `-p`. Usa solo contraseñas de prueba. Repite `--binary` para comparar varias compilaciones.
 
 ```bash
-python3 bench/compare.py --reference unrar --binary target/release/unrar-rs testdata/rar5_multiblock.rar
+python3 bench/compare.py --reference unrar --binary target/release/OtterUnrar testdata/rar5_multiblock.rar
 ```
 
 Mediciones en Linux x86-64 con AES, SHA y PCLMUL, compilación `release` predeterminada y UnRAR 7.30. Cada caso produce 128 MiB. La columna anterior corresponde a `f6f3a0d`. Los casos almacenados contienen datos pseudoaleatorios y los comprimidos repiten bloques de 2 KiB. El caso mixto repite bloques pseudoaleatorios de 512 KiB y usa un diccionario de 4 MiB. Los volúmenes son de 32 MiB, salvo los de 16 MiB del caso mixto. Los tiempos corresponden a la verificación sin escribir archivos. El SHA-256 de la salida coincidió en los seis casos.

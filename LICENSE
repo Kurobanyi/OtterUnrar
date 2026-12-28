@@ -1,4 +1,4 @@
-unrar-rs — Port en Rust puro del descompresor UnRAR 7.2.4 (en progreso).
+OtterUnrar — Port en Rust puro del descompresor UnRAR 7.2.4 (en progreso).
 
 Aviso de licencia obligatorio (UnRAR license.txt, párrafo 2):
 

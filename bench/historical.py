@@ -67,7 +67,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference")
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--rust", default="target/release/unrar-rs")
+    parser.add_argument("--rust", default="target/release/OtterUnrar")
     parser.add_argument("--cpp", default="bench/cpp_hash_bench")
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()

@@ -314,18 +314,18 @@ fn detect_format(file: &mut File) -> Result<u8, String> {
 }
 
 fn print_usage() {
-    eprintln!("unrar-rs {} — UnRAR 7.2.4", env!("CARGO_PKG_VERSION"));
+    eprintln!("OtterUnrar {} — UnRAR 7.2.4", env!("CARGO_PKG_VERSION"));
     eprintln!("  lb lista nombres, v lista detalles, -mtN usa de 1 a 16 hilos en t, -- termina las opciones");
     eprintln!("Uso:");
-    eprintln!("  unrar-rs l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
+    eprintln!("  OtterUnrar l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
     eprintln!(
-        "  unrar-rs t [-p<pass>] <archivo.rar>          Verificar CRC32/BLAKE2sp y descompresión"
+        "  OtterUnrar t [-p<pass>] <archivo.rar>          Verificar CRC32/BLAKE2sp y descompresión"
     );
-    eprintln!("  unrar-rs x [-p<pass>] <archivo.rar> [dir/]   Extraer conservando rutas");
-    eprintln!("  unrar-rs e [-p<pass>] <archivo.rar> [dir/]   Extraer sin rutas");
-    eprintln!("  unrar-rs p [-p<pass>] <archivo.rar>          Volcar archivos a stdout");
+    eprintln!("  OtterUnrar x [-p<pass>] <archivo.rar> [dir/]   Extraer conservando rutas");
+    eprintln!("  OtterUnrar e [-p<pass>] <archivo.rar> [dir/]   Extraer sin rutas");
+    eprintln!("  OtterUnrar p [-p<pass>] <archivo.rar>          Volcar archivos a stdout");
     eprintln!(
-        "  unrar-rs bench [MB]                          Benchmark CRC32, BLAKE2sp y AES-256-CBC"
+        "  OtterUnrar bench [MB]                          Benchmark CRC32, BLAKE2sp y AES-256-CBC"
     );
 }
 
@@ -418,7 +418,7 @@ fn main() {
         return;
     }
     if cmd == "--version" {
-        println!("unrar-rs {}", env!("CARGO_PKG_VERSION"));
+        println!("OtterUnrar {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if cmd == "bench" {

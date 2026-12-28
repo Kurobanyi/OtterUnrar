@@ -27,8 +27,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
-          ./target/release/unrar-rs bench 32 | tee benchmark.txt
-          ./target/release/unrar-rs t -mt2 testdata/store_small.rar
+          ./target/release/OtterUnrar bench 32 | tee benchmark.txt
+          ./target/release/OtterUnrar t -mt2 testdata/store_small.rar
           cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
       - name: Empaquetar binario y licencia
         shell: bash
@@ -36,14 +36,14 @@ jobs:
           mkdir dist
           cp LICENSE dist/
           if [[ "$RUNNER_OS" == Windows ]]; then
-            cp target/release/unrar-rs.exe dist/
+            cp target/release/OtterUnrar.exe dist/
           else
-            cp target/release/unrar-rs dist/
+            cp target/release/OtterUnrar dist/
           fi
           if [[ -f benchmark.txt ]]; then cp benchmark.txt dist/; fi
-          tar -czf unrar-rs-$RUNNER_OS-$RUNNER_ARCH.tar.gz -C dist .
+          tar -czf OtterUnrar-$RUNNER_OS-$RUNNER_ARCH.tar.gz -C dist .
       - uses: actions/upload-artifact@v4
         with:
-          name: unrar-rs-${{ runner.os }}-${{ runner.arch }}
-          path: unrar-rs-*.tar.gz
+          name: OtterUnrar-${{ runner.os }}-${{ runner.arch }}
+          path: OtterUnrar-*.tar.gz
           if-no-files-found: error

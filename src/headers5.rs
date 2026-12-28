@@ -86,7 +86,7 @@ impl std::fmt::Display for ParseError {
                 "CRC32 de cabecera inválido en offset {offset:#x}: esperado {expected:#010x}, obtenido {actual:#010x}"
             ),
             Self::Truncated { offset } => write!(f, "Archivo truncado en offset {offset:#x}"),
-            Self::EncryptedHeaders => write!(f, "Cabeceras cifradas (-hp) aún no soportadas en unrar-rs"),
+            Self::EncryptedHeaders => write!(f, "Cabeceras cifradas (-hp) aún no soportadas en OtterUnrar"),
         }
     }
 }

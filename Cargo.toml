@@ -1,12 +1,12 @@
 [package]
-name = "unrar-rs"
+name = "OtterUnrar"
 version = "0.1.0"
 edition = "2021"
 description = "Port progresivo a Rust puro del descompresor UnRAR 7.2.4 (solo lectura/descompresión, sin compresión RAR)."
 license-file = "LICENSE"
 
 [[bin]]
-name = "unrar-rs"
+name = "OtterUnrar"
 path = "src/main.rs"
 
 [profile.release]

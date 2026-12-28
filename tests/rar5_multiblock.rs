@@ -3,7 +3,7 @@ use std::process::Command;
 
 #[test]
 fn rar5_con_varios_bloques() {
-    let out = Command::new(env!("CARGO_BIN_EXE_unrar-rs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_OtterUnrar"))
         .args(["t", "testdata/rar5_multiblock.rar"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
@@ -21,7 +21,7 @@ fn parallel_verification_preserves_order_and_solid_groups() {
         "testfile.rar5.rar",
     ] {
         let run = |threads: &str| {
-            Command::new(env!("CARGO_BIN_EXE_unrar-rs"))
+            Command::new(env!("CARGO_BIN_EXE_OtterUnrar"))
                 .args(["t", threads, &format!("testdata/{file}")])
                 .output()
                 .unwrap()

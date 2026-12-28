@@ -523,7 +523,7 @@ mod tests {
         crypt_body.extend_from_slice(&[0x22u8; 16]); // iv
         rar.extend_from_slice(&build_block(HEAD5_CRYPT, 0, &crypt_body));
 
-        let path = std::env::temp_dir().join("unrar_rs_test_crypt.rar");
+        let path = std::env::temp_dir().join("otterunrar_test_crypt.rar");
         {
             let mut f = File::create(&path).unwrap();
             f.write_all(&rar).unwrap();
@@ -567,7 +567,7 @@ mod tests {
         // HEAD5_ENDARC (type=5)
         rar.extend_from_slice(&build_block(HEAD5_ENDARC, 0, &[0u8]));
 
-        let path = std::env::temp_dir().join("unrar_rs_test_store.rar");
+        let path = std::env::temp_dir().join("otterunrar_test_store.rar");
         {
             let mut f = File::create(&path).unwrap();
             f.write_all(&rar).unwrap();

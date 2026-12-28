@@ -1,0 +1,3 @@
+# aes 0.8 detecta las extensiones criptográficas ARMv8 en tiempo de ejecución.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))']
+rustflags = ["--cfg", "aes_armv8"]

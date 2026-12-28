@@ -153,7 +153,7 @@ pub(crate) fn make_decode_tables(length_table: &[u8], dec: &mut DecodeTable, siz
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn decode_number(inp: &mut BitInput<'_>, dec: &DecodeTable) -> usize {
     let bit_field = inp.getbits() & 0xFFFE;
     if bit_field < dec.decode_len[dec.quick_bits] {
@@ -439,6 +439,12 @@ fn apply_filter(
     }
 }
 
+#[inline(always)]
+fn copy_fixed<const N: usize>(window: &mut [u8], src: usize, dst: usize) {
+    let chunk: [u8; N] = window[src..src + N].try_into().unwrap();
+    window[dst..dst + N].copy_from_slice(&chunk);
+}
+
 /// Descompresor RAR 5.0/7.0 reutilizable (permite archivos sólidos).
 pub struct Unpacker50 {
     window: Vec<u8>,
@@ -519,7 +525,29 @@ impl Unpacker50 {
         if src_ptr < self.win_size - MAX_INC_LZ_MATCH
             && self.unp_ptr < self.win_size - MAX_INC_LZ_MATCH
         {
-            if distance == 1 {
+            let dst = self.unp_ptr;
+            if distance >= 8 && length <= 64 && (src_ptr < dst || src_ptr - dst >= length) {
+                // Coincidencias cortas (lo habitual en texto): bloques fijos
+                // en línea, sin memmove y sin escribir más allá de `length`.
+                // El último bloque se solapa con el anterior.
+                let w = &mut self.window;
+                if length >= 8 {
+                    let mut done = 0;
+                    while done + 8 < length {
+                        copy_fixed::<8>(w, src_ptr + done, dst + done);
+                        done += 8;
+                    }
+                    copy_fixed::<8>(w, src_ptr + length - 8, dst + length - 8);
+                } else if length >= 4 {
+                    copy_fixed::<4>(w, src_ptr, dst);
+                    copy_fixed::<4>(w, src_ptr + length - 4, dst + length - 4);
+                } else {
+                    for i in 0..length {
+                        w[dst + i] = w[src_ptr + i];
+                    }
+                }
+                self.unp_ptr += length;
+            } else if distance == 1 {
                 let value = self.window[src_ptr];
                 self.window[self.unp_ptr..self.unp_ptr + length].fill(value);
                 self.unp_ptr += length;
@@ -868,5 +896,34 @@ impl Unpacker50 {
 
         self.flush_buf(&mut out);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_string_coincide_con_la_copia_byte_a_byte() {
+        let mut u = Unpacker50::new(0x20000);
+        let size = u.win_size;
+        let base: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        u.first_win_done = true;
+        for unp in [0, 5, 100, 5000, size - MAX_INC_LZ_MATCH - 1, size - 3] {
+            for distance in [1, 2, 7, 8, 9, 15, 16, 63, 64, 100, size - 40, size - 9, size - 3, size] {
+                for length in (2..80).chain([300, 4099]) {
+                    u.window.copy_from_slice(&base);
+                    u.unp_ptr = unp;
+                    let mut expected = base.clone();
+                    // Misma semántica que memmove cuando el origen va delante.
+                    for i in 0..length {
+                        let from = (unp + size - distance + i) % size;
+                        expected[(unp + i) % size] = expected[from];
+                    }
+                    u.copy_string(length, distance);
+                    assert!(u.window == expected, "unp={unp} dist={distance} len={length}");
+                }
+            }
+        }
     }
 }

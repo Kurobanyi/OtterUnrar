@@ -93,7 +93,7 @@ impl<'a> BitInput<'a> {
         self.buf.get(idx - self.base).copied().unwrap_or(0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn addbits(&mut self, bits: usize) {
         let total = bits + self.in_bit;
         self.in_addr += total >> 3;
@@ -104,7 +104,7 @@ impl<'a> BitInput<'a> {
     }
 
     /// Devuelve 16 bits alineados a la izquierda desde `(in_addr, in_bit)`.
-    #[inline]
+    #[inline(always)]
     pub fn getbits(&self) -> u32 {
         let a = self.in_addr - self.base;
         let bit_field = if a + 4 <= self.buf.len() {
@@ -125,7 +125,7 @@ impl<'a> BitInput<'a> {
     }
 
     /// Devuelve 32 bits alineados a la izquierda desde `(in_addr, in_bit)`.
-    #[inline]
+    #[inline(always)]
     pub fn getbits32(&self) -> u32 {
         let a = self.in_addr - self.base;
         let mut v = if a + 4 <= self.buf.len() {
@@ -151,7 +151,7 @@ impl<'a> BitInput<'a> {
     }
 
     /// Devuelve 64 bits alineados a la izquierda desde `(in_addr, in_bit)`.
-    #[inline]
+    #[inline(always)]
     pub fn getbits64(&self) -> u64 {
         let a = self.in_addr - self.base;
         let mut v = if a + 8 <= self.buf.len() {

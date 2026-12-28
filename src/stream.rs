@@ -31,6 +31,7 @@ pub struct Crypt5Params {
 pub struct StreamEntry {
     pub name: String,
     pub is_dir: bool,
+    pub is_link: bool,
     pub is_solid: bool,
     pub is_encrypted: bool,
     pub crypt: Option<Crypt5Params>,
@@ -48,7 +49,7 @@ pub struct StreamEntry {
     pub crc32: Option<u32>,
     pub blake2sp: Option<[u8; 32]>,
     #[allow(dead_code)]
-    pub mtime: Option<u32>,
+    pub mtime: Option<u64>,
     pub data_offset: u64,
 }
 
@@ -273,7 +274,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                     .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
                 let _attrs = read_vint(&header_buf, &mut hpos)
                     .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
-                let mtime = if (file_flags & FHFL_UTIME) != 0 {
+                let mut mtime = if (file_flags & FHFL_UTIME) != 0 {
                     if hpos + 4 > header_buf.len() {
                         return Err(ParseError::Truncated { offset: hpos }.to_string());
                     }
@@ -284,7 +285,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                         header_buf[hpos + 3],
                     ]);
                     hpos += 4;
-                    Some(t)
+                    Some(t as u64)
                 } else {
                     None
                 };
@@ -313,7 +314,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                 if name_len > header_buf.len().saturating_sub(hpos) {
                     return Err(ParseError::Truncated { offset: hpos }.to_string());
                 }
-                let name = String::from_utf8_lossy(&header_buf[hpos..hpos + name_len]).into_owned();
+                let mut name = String::from_utf8_lossy(&header_buf[hpos..hpos + name_len]).into_owned();
                 hpos += name_len;
 
                 let (dict_size, entry_solid, method, algo_version, extra_dist) =
@@ -324,6 +325,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
 
                 let mut is_encrypted = false;
                 let mut versioned = false;
+                let mut is_link=false;
                 let mut copy_of = None;
                 let mut crypt_params: Option<Crypt5Params> = None;
                 let mut blake2sp_hash = None;
@@ -341,14 +343,33 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                         None => break,
                     };
                     match rec_type {
+                        3 => {
+                            let record = &header_buf[..rec_end];
+                            let flags=read_vint(record,&mut hpos).ok_or("Tiempo RAR5 truncado")?;
+                            if flags & 2 != 0 {
+                                let bytes=record.get(hpos..).ok_or("Tiempo RAR5 truncado")?;
+                                mtime=if flags & 1 != 0 {
+                                    Some(u32::from_le_bytes(bytes.get(..4).ok_or("Tiempo Unix truncado")?.try_into().unwrap()) as u64)
+                                } else {
+                                    let ticks=u64::from_le_bytes(bytes.get(..8).ok_or("Tiempo Windows truncado")?.try_into().unwrap());
+                                    (ticks/10_000_000).checked_sub(11_644_473_600)
+                                };
+                            }
+                        }
                         4 => {
                             let record = &header_buf[..rec_end];
                             read_vint(record, &mut hpos).ok_or("Versión RAR5 truncada")?;
-                            versioned = read_vint(record, &mut hpos).ok_or("Versión RAR5 truncada")? != 0;
+                            let version = read_vint(record, &mut hpos).ok_or("Versión RAR5 truncada")?;
+                            if version != 0 {
+                                if versioned { return Err("Versión RAR5 duplicada".into()); }
+                                versioned = true;
+                                name.push_str(&format!(";{version}"));
+                            }
                         }
                         5 => {
                             let record = &header_buf[..rec_end];
                             let kind = read_vint(record, &mut hpos).ok_or("Redirección RAR5 truncada")?;
+                            is_link=matches!(kind,1..=3);
                             if kind == 5 {
                                 read_vint(record, &mut hpos).ok_or("Referencia RAR5 truncada")?;
                                 let len = read_vint(record, &mut hpos).ok_or("Falta nombre RAR5")?;
@@ -410,6 +431,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
 
                 entries.push(StreamEntry {
                     name,
+                    is_link,
                     is_dir: (file_flags & FHFL_DIRECTORY) != 0,
                     is_solid: entry_solid,
                     is_encrypted,

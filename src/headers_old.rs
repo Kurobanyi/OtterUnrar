@@ -37,6 +37,7 @@ pub const LONG_BLOCK: u16 = 0x8000;
 pub struct OldFileEntry {
     pub name: String,
     pub is_dir: bool,
+    pub is_link: bool,
     #[allow(dead_code)]
     pub is_solid: bool,
     pub is_encrypted: bool,
@@ -51,6 +52,7 @@ pub struct OldFileEntry {
     pub crc32: u32,
     pub old_checksum: bool,
     pub versioned: bool,
+    pub mtime: Option<u64>,
     pub data_offset: u64,
     /// Salt de 8 bytes (presente si `LHD_SALT`), necesario junto con la
     /// contraseña para derivar la clave AES-128 de archivos cifrados.
@@ -257,6 +259,7 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
                     entries.push(OldFileEntry {
                         name,
                         is_dir,
+                        is_link: hdr[15] == 3 && file_attr & 0xf000 == 0xa000,
                         is_solid: (head_flags & LHD_SOLID) != 0,
                         is_encrypted: (head_flags & LHD_PASSWORD) != 0,
                         split_before: (head_flags & LHD_SPLIT_BEFORE) != 0,
@@ -268,6 +271,7 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
                         packed_size,
                         crc32: file_crc,
                         old_checksum: false,
+                        mtime: crate::cli::dos_time(u32::from_le_bytes(hdr[20..24].try_into().unwrap())),
                         versioned: head_flags & 0x0800 != 0,
                         data_offset: head_end,
                         salt,
@@ -333,6 +337,7 @@ fn parse_rar14(file: &mut File, main: &[u8; 7], file_len: u64) -> io::Result<Old
         entries.push(OldFileEntry {
             name: String::from_utf8_lossy(&name).into_owned(),
             is_dir,
+            is_link: false,
             is_solid: seen_file && is_solid,
             is_encrypted: flags & LHD_PASSWORD != 0,
             split_before: flags & LHD_SPLIT_BEFORE != 0,
@@ -344,6 +349,7 @@ fn parse_rar14(file: &mut File, main: &[u8; 7], file_len: u64) -> io::Result<Old
             packed_size,
             crc32: checksum.into(),
             old_checksum: true,
+            mtime: crate::cli::dos_time(u32::from_le_bytes(header[12..16].try_into().unwrap())),
             versioned: false,
             data_offset,
             salt: None,

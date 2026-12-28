@@ -158,3 +158,129 @@ fn preserve_input_archive() {
     assert!(!out.run(&["x", input.to_str().unwrap()]).status.success());
     assert_eq!(fs::read(input).unwrap(), fs::read(STORE).unwrap());
 }
+
+fn invoke(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_OtterUnrar"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn lists_and_sizes() {
+    let temp = Temp::new();
+    let list = temp.0.join("selection.txt");
+    fs::write(&list, "\u{feff}// nombres\r\n\"sub/datos.bin\"\r\n").unwrap();
+    let path = list.to_str().unwrap();
+    let selected = invoke(&["vb", STORE, &format!("@{path}")]);
+    assert!(selected.status.success());
+    assert_eq!(selected.stdout, b"sub/datos.bin\n");
+    assert_eq!(invoke(&["lb", "-cu", "-sl4k", STORE]).stdout, b"HOLA.TXT\n");
+    assert_eq!(
+        invoke(&["lb", &format!("-x@{path}"), STORE]).stdout,
+        b"hola.txt\n"
+    );
+    assert_eq!(invoke(&["lb", "-sm2700", STORE]).stdout, b"sub/datos.bin\n");
+    assert_eq!(invoke(&["lb", "-sl2700", STORE]).status.code(), Some(10));
+    assert_eq!(
+        invoke(&["lb", "-sl18446744073709551615g", STORE])
+            .status
+            .code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn technical_output_and_message_channels() {
+    let out = invoke(&["vt", "-ierr", STORE]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CRC32: 65887D27"));
+    let out = invoke(&["lb", "-inul", "does-not-exist"]);
+    assert!(!out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(invoke(&["p", "-inul", "-n*.txt", STORE]).stdout.len(), 2700);
+}
+
+#[test]
+fn output_directory_prefix_and_auto_rename() {
+    let out = Temp::new();
+    let op = format!("-op{}", out.0.display());
+    let args = ["x", "-cu", "-or", "-ep4sub", &op, STORE, "sub/datos.bin"];
+    for _ in 0..2 {
+        assert!(invoke(&args).status.success());
+    }
+    assert_eq!(
+        fs::read(out.0.join("DATOS.BIN")).unwrap(),
+        fs::read(out.0.join("DATOS(1).BIN")).unwrap()
+    );
+    assert_eq!(fs::read_dir(&out.0).unwrap().count(), 2);
+}
+
+#[test]
+fn stdin_spool_is_removed_on_success_and_failure() {
+    let temp = Temp::new();
+    for (path, ok) in [(STORE, true), ("Cargo.toml", false)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_OtterUnrar"))
+            .args(["t", "-si"])
+            .env("TMPDIR", &temp.0)
+            .env("TEMP", &temp.0)
+            .env("TMP", &temp.0)
+            .stdin(fs::File::open(path).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn modification_time_and_freshen() {
+    let temp = Temp::new();
+    let archive = "testdata/independent4.rar";
+    assert!(temp.run(&["x", "-f", archive]).status.success());
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    assert!(temp.run(&["x", "-u", "-ta1970", archive]).status.success());
+    let file = temp.0.join("data0.txt");
+    let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, b"local").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert!(temp.run(&["x", "-u", archive]).status.success());
+    assert_eq!(fs::read(&file).unwrap(), b"local");
+    assert_eq!(invoke(&["lb", "-tb1980", archive]).status.code(), Some(10));
+}
+
+#[test]
+fn disk_budget_applies_to_selected_files_before_writes() {
+    let temp = Temp::new();
+    assert_eq!(temp.run(&["x", "-limd16k", STORE]).status.code(), Some(4));
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    assert!(temp
+        .run(&["x", "-limd16k", "-n*.bin", STORE])
+        .status
+        .success());
+    assert_eq!(
+        fs::metadata(temp.0.join("sub/datos.bin")).unwrap().len(),
+        16384
+    );
+}
+
+#[test]
+fn keep_broken_reports_error_and_preserves_prior_files() {
+    let temp = Temp::new();
+    let bad = temp.0.join("bad.rar");
+    let mut bytes = fs::read(STORE).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 1;
+    fs::write(&bad, bytes).unwrap();
+    let args = ["x", "-kb", bad.to_str().unwrap()];
+    let file = temp.0.join("sub/datos.bin");
+    assert_eq!(temp.run(&args).status.code(), Some(4));
+    assert!(file.exists());
+    fs::write(&file, b"original").unwrap();
+    assert_eq!(temp.run(&args).status.code(), Some(4));
+    assert_eq!(fs::read(file).unwrap(), b"original");
+}

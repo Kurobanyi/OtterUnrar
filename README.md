@@ -13,7 +13,7 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 - **Hashing (`src/crc32.rs`, `src/blake2s.rs`):** `CRC-32` Slicing-by-16 y `BLAKE2s`/`BLAKE2sp` (serial y paralelo en 4 hilos con `std::thread::scope`).
 - **Criptografía RAR 5.0 (`src/sha256.rs`, `src/aes.rs`, `src/stream.rs`):** `SHA-256`, `HMAC-SHA-256`, `PBKDF2`, `AES-256-CBC` (FIPS 197/180-4) y soporte CLI `-p<contraseña>` tanto para entradas como para cabeceras `-hp` (`psw_check` + `ConvertHashToMAC`).
 - **Criptografía RAR 1.3–4.x (`src/sha1.rs`, `src/crypt_old.rs`, `src/aes.rs`):** cifrados `CRYPT_RAR13`, `CRYPT_RAR15` y `CRYPT_RAR20`, `SHA-1` y AES-128-CBC (2^18 rondas, salt de 8 bytes) para archivos cifrados; soporte CLI `-p<contraseña>` para datos y cabeceras RAR3/4 (`-hp`).
-- **CLI (`src/main.rs`):** `lb`, `v`, `l`, `t`, `x`, `e`, `p` y `bench`, con protección contra *path traversal* (`safe_join`).
+- **CLI (`src/main.rs`, `src/cli.rs`, `src/extract.rs`):** `lb`, `v`, `l`, `t`, `x`, `e`, `p` y `bench`, con protección contra *path traversal* (`safe_join`).
 
 ## Compatibilidad
 
@@ -26,7 +26,7 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 - `x` y `e` escriben cada archivo en un temporal del directorio de destino y lo publican después de comprobar el tamaño y los hashes disponibles. Por defecto se reemplazan los archivos existentes. `-o-` conserva los existentes y requiere soporte de enlaces físicos para publicar archivos nuevos. `-o+` permite reemplazarlos. El cambio se aplica por archivo, no al directorio completo.
 - `-n<patrón>` incluye nombres y `-x<patrón>` los excluye. Se admiten `*` y `?`, distinguiendo mayúsculas. Un patrón sin separador se aplica al nombre final. Usa comillas para evitar que el intérprete de comandos expanda los patrones. En `x` y `e` se interpreta el último argumento sin comodines como destino. Usa `-n` para elegir un archivo concreto.
 - `-ad` añade un subdirectorio con el nombre del RAR. `-ep` elimina las rutas. `-idq` y `-inul` silencian confirmaciones. `-p-` desactiva la contraseña. `-y` se acepta para scripts sin interacción.
-- La comparación con UnRAR 7.30 coincidió en 109 de los 110 casos originales y en los dos nuevos archivos de cuatro entradas. Una muestra con un filtro RAR3 truncado se rechaza. Se mantiene la comprobación del bytecode, el tamaño y el CRC.
+- La comparación con UnRAR 7.30 coincidió en 109 de los 110 casos originales y en los dos nuevos archivos de cuatro entradas. El port rechaza `as-vm-1-trigger.rar` por un filtro RAR3 truncado. En esta muestra UnRAR 7.30 anuncia 8 bytes y devuelve cero bytes con estado de éxito. Se mantiene la comprobación del bytecode, el tamaño y el CRC.
 - `lb` muestra solo los nombres y `v` equivale a `l`. Usa `--` para cerrar la lista de opciones, `--help` para consultar el uso y `--version` para ver la versión de Cargo.
 
 ## Uso
@@ -42,6 +42,32 @@ cargo build --release
 ./target/release/OtterUnrar x -pclave archivo.rar destino/
 ./target/release/OtterUnrar bench 256
 ```
+
+### Opciones de la CLI en main
+
+| Uso | Opciones |
+| --- | --- |
+| Listados | `lb` y `vb` muestran nombres. `lt` y `vt` incluyen tamaño, CRC, diccionario, cifrado, modo sólido y fecha disponible. `l`, `v`, `la` y `va` comparten un listado de entradas, sin cabeceras de servicio. |
+| Destino | `-opRUTA` indica el destino. `-ad` crea un subdirectorio dentro del destino, `-ad1` junto al RAR y `-ad2` usa directamente el directorio del RAR. `-apRUTA` y `-ep4RUTA` quitan el prefijo indicado del nombre extraído. |
+| Colisiones | `-or` conserva el original y añade un sufijo como `(1)` antes de la extensión. Requiere enlaces físicos. `-cl` y `-cu` convierten los nombres a minúsculas y mayúsculas. |
+| Listas | `@lista`, `-n@lista` y `-x@lista` leen patrones UTF-8, uno por línea. `-n@` y `-x@` leen desde stdin. `-@` desactiva las listas y `-@+` vuelve a activarlas. |
+| Tamaño | `-sl4k` selecciona menos de 4096 bytes. `-sm2M` selecciona más de 2 000 000 bytes. Las unidades k, m, g y t son binarias, las mayúsculas son decimales. `-limd` limita la suma de tamaños de los archivos que se escribirán, sin contar temporales de stdin ni el espacio de metadatos. |
+| Fechas | `-ta20250101` y `-tb20260101` seleccionan modificaciones desde el primer instante, incluido, hasta el segundo, excluido. Admite hasta YYYYMMDDHHMMSS. `-tn2d` y `-to4h` comparan antigüedad en semanas, días, horas, minutos o segundos. Se usa UTC, incluso para marcas DOS sin zona horaria. |
+| Actualización | `-tsm` restaura la fecha de modificación y `-tsm-` la desactiva. `-u` escribe archivos nuevos o más recientes. `-f` solo actualiza los existentes si la copia archivada es más reciente. Ambos conservan la fecha al escribir. Si falta la fecha se conserva el destino existente. |
+| Versiones | `-ver` extrae todas las versiones con los sufijos históricos. `-ver2` selecciona la segunda versión y elimina el sufijo al extraer. |
+| Entrada y mensajes | `-si[nombre]` guarda el RAR recibido por stdin en un temporal que se elimina al salir. Requiere espacio para el RAR completo. `-ierr` dirige mensajes y listados a stderr. `-inul` silencia mensajes, sin alterar los bytes del comando `p`. |
+| Entradas especiales | `-mes` omite entradas cifradas si las cabeceras son legibles. `-ol-` omite enlaces simbólicos. Cuando la omisión pueda romper un grupo sólido se devuelve un error. `-kb` conserva datos parciales en un destino nuevo y devuelve error, sin reemplazar un archivo existente. |
+
+Ejemplos para seleccionar versiones y limitar la salida:
+
+```bash
+OtterUnrar lt archivo.rar
+OtterUnrar x -or -tsm -limd2g -opsalida archivo.rar @seleccion.txt
+OtterUnrar x -ver2 archivo.rar versiones/
+OtterUnrar t -si < archivo.rar
+```
+
+La compatibilidad de opciones es parcial. No se han implementado, entre otras, la generación de nombres con `-ag`, la eliminación automática con `-da`, la restauración de propietarios ni los límites de memoria y tiempo de UnRAR. Las opciones desconocidas producen un error.
 
 ## Binarios
 
@@ -67,6 +93,27 @@ Con cuatro hilos, la extracción tardó un 32 % menos que con uno. La diferencia
 
 ```bash
 python3 bench/scaling.py multi.rar --reference unrar --runs 5 --threads 1 2 4 8
+```
+
+### Segunda prueba con 32 entradas independientes
+
+Se usaron 32 entradas de 64 MiB, 2 GiB de salida total, en el mismo entorno con cuota de dos CPU. Se ejecutó la versión 0.2.0, con cinco rondas medidas y comparación SHA-256 de los 32 archivos en cada extracción. [Muestras de las rondas](bench/scaling-32-results.txt).
+
+| Hilos solicitados | Verificación (ms) | Extracción (ms) |
+| ---: | ---: | ---: |
+| 1 | 112,05 | 535,61 |
+| 2 | 71,05 | 412,30 |
+| 4 | 51,05 | 422,66 |
+| 8 | 80,99 | 399,46 |
+| 16 | 94,08 | 409,66 |
+| 32 | 99,77 | 426,61 |
+
+La variación entre rondas supera la diferencia entre las medianas de extracción de 8 y 16 hilos. No se puede extrapolar este resultado a procesadores de 8, 16 o 32 núcleos. En Linux con cgroup v2, `--physical-cores` verifica la cuota visible y fija afinidad a una CPU lógica por núcleo visible. Una máquina virtual puede exponer una topología distinta de la del equipo anfitrión.
+
+```bash
+python3 bench/scaling.py multi32.rar --runs 5 --threads 1 2 4 8 16 32
+# En una máquina con suficiente capacidad, para limitar la prueba a 8 núcleos
+python3 bench/scaling.py multi32.rar --physical-cores 8 --runs 5 --threads 1 2 4 8
 ```
 
 ## Comparación anterior de archivos reales (0.1.0)

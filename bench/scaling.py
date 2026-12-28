@@ -1,11 +1,39 @@
 """Measure t and x by worker count on a trusted archive with unique file names."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import statistics
 import subprocess
 import tempfile
 import time
+
+
+def select_cores(count):
+    """Linux: select one logical CPU per visible physical core and check quotas."""
+    if not hasattr(os, "sched_getaffinity") or count < 1:
+        raise ValueError("Physical core selection requires Linux and a positive count")
+    quota_path = Path("/sys/fs/cgroup/cpu.max")
+    if not quota_path.exists():
+        raise ValueError("A cgroup v2 CPU quota is required to validate this measurement")
+    quota, period = quota_path.read_text().split()
+    if quota != "max" and int(quota) < count * int(period):
+        raise ValueError(f"CPU quota {int(quota)/int(period):g} below requested {count}")
+    cpus = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        directory = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        identity = tuple(int((directory / key).read_text())
+                         for key in ("physical_package_id", "core_id"))
+        if min(identity) < 0:
+            raise ValueError("CPU topology unavailable")
+        cpus.setdefault(identity, cpu)
+    if len(cpus) < count:
+        raise ValueError(f"Only {len(cpus)} distinct cores available")
+    selected = set(list(cpus.values())[:count])
+    os.sched_setaffinity(0, selected)
+    if os.sched_getaffinity(0) != selected:
+        raise RuntimeError("CPU affinity was not applied")
+    print(f"Visible cores: {count}, logical CPU IDs: {sorted(selected)}, cpu.max: {quota} {period}")
 
 
 def manifest(folder):
@@ -34,11 +62,19 @@ if __name__ == "__main__":
     parser.add_argument("--reference", default="unrar")
     parser.add_argument("--rust", default="target/release/OtterUnrar")
     parser.add_argument("--root", default=None)
+    parser.add_argument("--physical-cores", type=int, help="Pin to N distinct cores on Linux")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 2, 4, 8])
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("runs must be positive")
+    if not all(1 <= n <= 64 for n in args.threads):
+        parser.error("threads must be between 1 and 64")
+    if args.physical_cores is not None:
+        try:
+            select_cores(args.physical_cores)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     for action in ("t", "x"):
         programs = [[args.reference, action, "-inul", args.archive]]
         programs += [[args.rust, action, f"-mt{n}", args.archive] for n in args.threads]

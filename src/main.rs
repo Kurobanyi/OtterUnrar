@@ -6,6 +6,7 @@
 mod aes;
 mod bit_input;
 mod blake2s;
+mod cli;
 mod crc32;
 mod crypt_old;
 mod extract;
@@ -30,6 +31,7 @@ use std::time::Instant;
 
 use aes::{Aes128, Aes256};
 use blake2s::Blake2sp;
+use cli::FileInfo;
 use crc32::crc32_update;
 use headers5::{RAR4_SIGNATURE, RAR5_SIGNATURE};
 use headers_old::{OldFileEntry, RAR14_SIGNATURE};
@@ -325,6 +327,12 @@ fn print_usage() {
     eprintln!("  lb lista nombres, v lista detalles, -- termina las opciones");
     eprintln!("  -mt1 a -mt64 para t/x/e, -o- omitir existentes, -o+ sobrescribir, -ep sin rutas, -ad subdirectorio");
     eprintln!("  -n<patrón> incluir, -x<patrón> excluir, -idq ocultar confirmaciones");
+    eprintln!("  lb/vb nombres, lt/vt detalles, la/va listado de entradas");
+    eprintln!("  -op<destino> -or -cl -cu -ad1 -ad2 -ap<ruta> -ep4<ruta> -u -f -tsm");
+    eprintln!("  -sl<tamaño> -sm<tamaño> -ta<fecha> -tb<fecha> -tn<edad> -to<edad>");
+    eprintln!("  @lista -n@lista -x@lista -@ -@+ -ierr -inul -ver[n]");
+    eprintln!("  -si[nombre] leer RAR de stdin usando almacenamiento temporal");
+    eprintln!("  -limd<tamaño> limitar escritura, -mes omitir cifrados, -ol- omitir enlaces, -kb conservar parciales");
     eprintln!("Uso:");
     eprintln!("  OtterUnrar l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
     eprintln!(
@@ -455,93 +463,67 @@ fn main() {
         return;
     }
 
-    let mut password: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4);
-    let mut opts = extract::Options {
-        flat: cmd == "e",
-        ..Default::default()
-    };
-    let mut subdir = false;
-    let mut options = true;
-    for a in &raw_args[2..] {
-        if !options {
-            positional.push(a.clone());
-        } else if a == "--" {
-            options = false;
-        } else if a == "-o-" {
-            opts.skip_existing = true;
-        } else if a == "-o+" {
-            opts.skip_existing = false;
-        } else if a == "-y" {
-            continue;
-        } else if a == "-ep" {
-            opts.flat = true;
-        } else if a == "-ad" {
-            subdir = true;
-        } else if a == "-idq" || a == "-inul" {
-            opts.quiet = true;
-        } else if let Some(m) = a.strip_prefix("-x") {
-            opts.exclude.push(m.into());
-        } else if let Some(m) = a.strip_prefix("-n") {
-            opts.include.push(m.into());
-        } else if let Some(n) = a.strip_prefix("-mt") {
-            threads = n
-                .parse()
-                .ok()
-                .filter(|v| (1..=64).contains(v))
-                .unwrap_or_else(|| {
-                    eprintln!("Use -mt1 a -mt64");
-                    std::process::exit(1)
-                });
-        } else if a == "-p-" {
-            password = None;
-        } else if let Some(p) = a.strip_prefix("-p") {
-            password = Some(p.to_string());
-        } else if a.starts_with('-') {
-            eprintln!("Opción desconocida: {a}");
-            std::process::exit(1);
-        } else {
-            positional.push(a.clone());
+    let parsed = cli::Command::parse(cmd, &raw_args[2..]).unwrap_or_else(|err| {
+        if !raw_args[2..]
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case("-inul"))
+        {
+            eprintln!("{err}");
         }
-    }
+        std::process::exit(1)
+    });
+    std::process::exit(run(cmd, parsed));
+}
 
-    if positional.is_empty() {
-        print_usage();
-        std::process::exit(1);
+fn run(cmd: &str, parsed: cli::Command) -> i32 {
+    let cli::Command {
+        options: mut opts,
+        archive,
+        dest,
+        password,
+        mut threads,
+        silent,
+        stderr,
+        stdin,
+    } = parsed;
+    macro_rules! println {
+        ($($args:tt)*) => {
+            if !silent {
+                if stderr {std::eprintln!($($args)*);} else {std::println!($($args)*);}
+            }
+        };
     }
-
-    let archive_path = &positional[0];
-    let mut dest = PathBuf::from(".");
-    let mut masks = &positional[1..];
-    if matches!(cmd, "x" | "e") {
-        if let Some(last) = masks.last().filter(|a| !a.contains(['*', '?'])) {
-            dest = PathBuf::from(last);
-            masks = &masks[..masks.len() - 1];
-        }
-        if subdir {
-            if let Some(stem) = Path::new(archive_path).file_stem() {
-                dest.push(stem);
+    macro_rules! eprintln {
+        ($($args:tt)*) => {if !silent {std::eprintln!($($args)*);}};
+    }
+    let spool = if stdin {
+        match cli::Spool::stdin() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("Error leyendo stdin: {e}");
+                return 2;
             }
         }
-    }
-    opts.include.extend_from_slice(masks);
+    } else {
+        None
+    };
+    let archive_path = spool
+        .as_ref()
+        .map_or_else(|| Path::new(&archive), |s| s.0.as_path());
     let pwd_ref = password.as_deref();
     let mut file = match File::open(archive_path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("Error abriendo '{archive_path}': {e}");
-            std::process::exit(2);
+            eprintln!("Error abriendo '{archive}': {e}");
+            return 2;
         }
     };
 
     let fmt = match detect_format(&mut file) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("Error analizando '{archive_path}': {e}");
-            std::process::exit(3);
+            eprintln!("Error analizando '{archive}': {e}");
+            return 3;
         }
     };
 
@@ -552,56 +534,32 @@ fn main() {
     };
 
     if fmt == 4 {
-        let archive = match volumes::read_old(Path::new(archive_path), file, pwd_ref) {
+        let mut archive = match volumes::read_old(archive_path, file, pwd_ref) {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("Error analizando '{archive_path}': {e}");
-                std::process::exit(3);
+                eprintln!("Error analizando '{archive}': {e}");
+                return 3;
             }
         };
-        if !opts.include.is_empty() && !archive.iter().any(|e| opts.selected(&e.name)) {
-            std::process::exit(10);
+        if let Some(code) = cli::prepare(cmd, &mut archive, &opts, silent, stderr) {
+            return code;
         }
         match cmd {
-            "lb" => {
-                for e in &archive {
-                    if !opts.selected(&e.name) {
-                        continue;
-                    }
-                    println!("{}", e.name);
-                }
-            }
-            "l" | "v" => {
-                println!(
-                    "{:<10} {:<10} {:<9} {:<10} Nombre",
-                    "Tamaño", "Comprim.", "Método", "CRC32"
-                );
-                for e in &archive {
-                    if !opts.selected(&e.name) {
-                        continue;
-                    }
-                    let kind = if e.is_dir { "DIR" } else { "FILE" };
-                    let method = format!("m{}/v{}/{}", e.method, e.unp_ver, kind);
-                    println!(
-                        "{:<10} {:<10} {:<9} {:08X}   {}",
-                        e.unpacked_size, e.packed_size, method, e.crc32, e.name
-                    );
-                }
-            }
             "t" => {
                 let dependent = archive.iter().any(|e| e.is_solid);
                 if dependent {
                     threads = 1;
                 }
                 let results = run_entries(&archive, threads, |e, (u15, u20, u30), buf| {
-                    if e.is_dir || (!dependent && !opts.selected(&e.name)) {
+                    if e.is_dir || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
+                    {
                         return Ok((0, 0));
                     }
                     process_old_entry(e, pwd_ref, u15, u20, u30, buf, |_| {})
                 });
                 let mut failed = 0usize;
                 for (e, result) in archive.iter().zip(results) {
-                    if !dependent && !opts.selected(&e.name) {
+                    if !dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime) {
                         continue;
                     }
                     if e.is_dir {
@@ -610,7 +568,7 @@ fn main() {
                     match result {
                         Ok((written, actual_crc)) => {
                             if actual_crc == e.crc32 && written == e.unpacked_size {
-                                if !opts.quiet && opts.selected(&e.name) {
+                                if !opts.quiet && opts.selected(&e.name, e.unpacked_size, e.mtime) {
                                     println!("OK      {}", e.name);
                                 }
                             } else {
@@ -625,7 +583,7 @@ fn main() {
                     }
                 }
                 if failed > 0 {
-                    std::process::exit(4);
+                    return 4;
                 }
                 if !opts.quiet {
                     println!("All OK");
@@ -634,16 +592,9 @@ fn main() {
             "x" | "e" => {
                 if let Err(err) = opts.protect(&archive) {
                     eprintln!("Error de volumen: {err}");
-                    std::process::exit(2);
+                    return 2;
                 }
-                let items: Vec<_> = archive
-                    .iter()
-                    .map(|e| extract::Item {
-                        name: &e.name,
-                        dir: e.is_dir,
-                        versioned: e.versioned,
-                    })
-                    .collect();
+                let items: Vec<_> = archive.iter().map(|e| e.info().item).collect();
                 if let Err(e) = extract::extract(
                     &items,
                     &dest,
@@ -660,7 +611,7 @@ fn main() {
                     },
                 ) {
                     eprintln!("ERROR   {e}");
-                    std::process::exit(4);
+                    return 4;
                 }
                 if !opts.quiet {
                     println!("All OK");
@@ -677,7 +628,9 @@ fn main() {
                     if e.is_dir {
                         continue;
                     }
-                    let selected = !e.versioned && opts.selected(&e.name);
+                    let selected = opts
+                        .output_name(&e.name, e.versioned)
+                        .is_some_and(|name| opts.selected(name, e.unpacked_size, e.mtime));
                     if !dependent && !selected {
                         continue;
                     }
@@ -705,32 +658,32 @@ fn main() {
                                 .or_else(|| write_error.map(|err| err.to_string()))
                                 .unwrap_or_else(|| "CRC o tamaño incorrecto".into())
                         );
-                        std::process::exit(4);
+                        return 4;
                     }
                 }
                 if let Err(err) = handle.flush() {
                     eprintln!("Error de escritura: {err}");
-                    std::process::exit(4);
+                    return 4;
                 }
             }
             _ => {
                 print_usage();
-                std::process::exit(1);
+                return 1;
             }
         }
-        return;
+        return 0;
     }
 
-    let archive = match volumes::read_rar5(Path::new(archive_path), file, pwd_ref) {
+    let mut archive = match volumes::read_rar5(archive_path, file, pwd_ref) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("Error analizando '{archive_path}': {e}");
-            std::process::exit(3);
+            eprintln!("Error analizando '{archive}': {e}");
+            return 3;
         }
     };
 
-    if !opts.include.is_empty() && !archive.iter().any(|e| opts.selected(&e.name)) {
-        std::process::exit(10);
+    if let Some(code) = cli::prepare(cmd, &mut archive, &opts, silent, stderr) {
+        return code;
     }
     let max_window = archive
         .iter()
@@ -741,42 +694,16 @@ fn main() {
     // Limitar los diccionarios simultáneos a 1 GiB.
     threads = threads.min(((1usize << 30) / max_window).max(1));
     match cmd {
-        "lb" => {
-            for e in &archive {
-                if !opts.selected(&e.name) {
-                    continue;
-                }
-                println!("{}", e.name);
-            }
-        }
-        "l" | "v" => {
-            println!(
-                "{:<10} {:<10} {:<8} {:<10} Nombre",
-                "Tamaño", "Comprim.", "Método", "CRC32"
-            );
-            for e in &archive {
-                if !opts.selected(&e.name) {
-                    continue;
-                }
-                let crc_s = e
-                    .crc32
-                    .map(|c| format!("{c:08X}"))
-                    .unwrap_or_else(|| "--------".to_string());
-                let kind = if e.is_dir { "DIR" } else { "FILE" };
-                let method = format!("m{}/{kind}", e.method);
-                println!(
-                    "{:<10} {:<10} {:<8} {:<10} {}",
-                    e.unpacked_size, e.packed_size, method, crc_s, e.name
-                );
-            }
-        }
         "t" => {
             let dependent = archive.iter().any(|e| e.is_solid || e.copy_of.is_some());
             if dependent {
                 threads = 1;
             }
             let results = run_entries(&archive, threads, |e, decoder, buf| {
-                if e.is_dir || e.copy_of.is_some() || (!dependent && !opts.selected(&e.name)) {
+                if e.is_dir
+                    || e.copy_of.is_some()
+                    || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
+                {
                     return Ok((0, 0, None));
                 }
                 process_rar5_entry(e, pwd_ref, decoder, buf, |_| {})
@@ -784,7 +711,7 @@ fn main() {
             let mut failed = 0usize;
             let mut verified = std::collections::HashMap::new();
             for (e, result) in archive.iter().zip(results) {
-                if !dependent && !opts.selected(&e.name) {
+                if !dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime) {
                     continue;
                 }
                 if e.is_dir {
@@ -808,7 +735,7 @@ fn main() {
                         };
                         if crc_ok && blake_ok && written == e.unpacked_size {
                             verified.insert(e.name.clone(), written);
-                            if !opts.quiet && opts.selected(&e.name) {
+                            if !opts.quiet && opts.selected(&e.name, e.unpacked_size, e.mtime) {
                                 println!("OK      {}", e.name);
                             }
                         } else {
@@ -826,7 +753,7 @@ fn main() {
                 }
             }
             if failed > 0 {
-                std::process::exit(4);
+                return 4;
             }
             if !opts.quiet {
                 println!("All OK");
@@ -835,16 +762,9 @@ fn main() {
         "x" | "e" => {
             if let Err(err) = opts.protect(&archive) {
                 eprintln!("Error de volumen: {err}");
-                std::process::exit(2);
+                return 2;
             }
-            let items: Vec<_> = archive
-                .iter()
-                .map(|e| extract::Item {
-                    name: &e.name,
-                    dir: e.is_dir,
-                    versioned: e.versioned,
-                })
-                .collect();
+            let items: Vec<_> = archive.iter().map(|e| e.info().item).collect();
             if let Err(e) = extract::extract(
                 &items,
                 &dest,
@@ -881,7 +801,7 @@ fn main() {
                 },
             ) {
                 eprintln!("ERROR   {e}");
-                std::process::exit(4);
+                return 4;
             }
             if !opts.quiet {
                 println!("All OK");
@@ -899,7 +819,9 @@ fn main() {
                 if e.copy_of.is_some() {
                     continue;
                 }
-                let selected = !e.versioned && opts.selected(&e.name);
+                let selected = opts
+                    .output_name(&e.name, e.versioned)
+                    .is_some_and(|name| opts.selected(name, e.unpacked_size, e.mtime));
                 if !dependent && !selected {
                     continue;
                 }
@@ -920,17 +842,18 @@ fn main() {
                             .or_else(|| write_error.map(|err| err.to_string()))
                             .unwrap_or_else(|| "CRC o tamaño incorrecto".into())
                     );
-                    std::process::exit(4);
+                    return 4;
                 }
             }
             if let Err(err) = handle.flush() {
                 eprintln!("Error de escritura: {err}");
-                std::process::exit(4);
+                return 4;
             }
         }
         _ => {
             print_usage();
-            std::process::exit(1);
+            return 1;
         }
     }
+    0
 }

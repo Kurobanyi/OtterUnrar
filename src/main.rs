@@ -864,7 +864,8 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                             (Some(exp), Some(act)) => exp == act,
                             _ => true,
                         };
-                        if crc_ok && blake_ok && written == e.unpacked_size {
+                        let size_ok = e.unknown_unp_size || written == e.unpacked_size;
+                        if crc_ok && blake_ok && size_ok {
                             verified.insert(e.name.clone(), written);
                             if !opts.quiet && opts.selected(&e.name, e.unpacked_size, e.mtime) {
                                 println!("OK      {}", e.name);
@@ -917,7 +918,8 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                     };
                     let (size, crc, hash) =
                         process_rar5_entry(source, pwd_ref, decoder, buf, sink)?;
-                    if size != e.unpacked_size
+                    let size_ok = e.unknown_unp_size || size == e.unpacked_size;
+                    if !size_ok
                         || source.crc32.is_some_and(|v| v != crc)
                         || source.blake2sp.is_some_and(|v| Some(v) != hash)
                     {
@@ -958,7 +960,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                             write_error = handle.write_all(chunk).err();
                         }
                     });
-                let valid = matches!(result, Ok((size, actual, hash)) if size == e.unpacked_size && !(e.crc32.is_some_and(|expected| expected != actual) || e.blake2sp.is_some_and(|expected| Some(expected) != hash)));
+                let valid = matches!(result, Ok((size, actual, hash)) if (e.unknown_unp_size || size == e.unpacked_size) && !(e.crc32.is_some_and(|expected| expected != actual) || e.blake2sp.is_some_and(|expected| Some(expected) != hash)));
                 if !valid || write_error.is_some() {
                     eprintln!(
                         "ERROR   {} ({})",

@@ -12,8 +12,9 @@ use crate::aes::Aes256;
 use crate::crc32::crc32;
 use crate::headers5::{
     decode_dict_size, ParseError, FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_HASH_BLAKE2,
-    FHFL_CRC32, FHFL_DIRECTORY, FHFL_UTIME, HEAD5_CRYPT, HEAD5_ENDARC, HEAD5_FILE, HEAD5_MAIN,
-    HEAD5_SERVICE, HFL_DATA, HFL_EXTRA, HFL_SPLITAFTER, HFL_SPLITBEFORE, RAR5_SIGNATURE,
+    FHFL_CRC32, FHFL_DIRECTORY, FHFL_UNPUNKNOWN, FHFL_UTIME, HEAD5_CRYPT, HEAD5_ENDARC, HEAD5_FILE,
+    HEAD5_MAIN, HEAD5_SERVICE, HFL_DATA, HFL_EXTRA, HFL_SPLITAFTER, HFL_SPLITBEFORE,
+    RAR5_SIGNATURE,
 };
 use crate::sha256::{pbkdf2_rar5, sha256};
 use crate::vint::read_vint;
@@ -48,6 +49,7 @@ pub struct StreamEntry {
     pub probe: bool,
     pub extra_dist: bool,
     pub unpacked_size: u64,
+    pub unknown_unp_size: bool,
     pub packed_size: u64,
     pub crc32: Option<u32>,
     pub blake2sp: Option<[u8; 32]>,
@@ -116,20 +118,34 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
             }
             let mut iv = [0u8; 16];
             file.read_exact(&mut iv).map_err(|e| e.to_string())?;
-            let mut first_blk = [0u8; 16];
-            file.read_exact(&mut first_blk).map_err(|e| e.to_string())?;
+            let mut first_ct = [0u8; 16];
+            file.read_exact(&mut first_ct).map_err(|e| e.to_string())?;
+            let mut first_blk = first_ct;
             let aes = Aes256::new(hkey);
             aes.decrypt_cbc(&iv, &mut first_blk);
 
-            let head_crc = u32::from_le_bytes([first_blk[0], first_blk[1], first_blk[2], first_blk[3]]);
+            let head_crc =
+                u32::from_le_bytes([first_blk[0], first_blk[1], first_blk[2], first_blk[3]]);
             let mut p = 4usize;
-            let head_size = read_vint(&first_blk, &mut p)
-                .ok_or_else(|| "Cabecera cifrada RAR5 inválida o contraseña incorrecta".to_string())?;
-            if head_size > 0x1fffff { return Err("Cabecera RAR5 demasiado grande".into()); }
+            let head_size = read_vint(&first_blk, &mut p).ok_or_else(|| {
+                "Cabecera cifrada RAR5 inválida o contraseña incorrecta".to_string()
+            })?;
+            if head_size > 0x1fffff {
+                return Err("Cabecera RAR5 demasiado grande".into());
+            }
             let vint_len = p - 4;
-            let total_plain = p + head_size as usize;
-            let aligned_total = (total_plain + 15) & !15;
-            if pos + 16 + aligned_total as u64 > file_len {
+            let total_plain = p
+                .checked_add(head_size as usize)
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+            let aligned_total = total_plain
+                .checked_add(15)
+                .map(|v| v & !15)
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+            let head_end = pos
+                .checked_add(16)
+                .and_then(|v| v.checked_add(aligned_total as u64))
+                .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+            if head_end > file_len {
                 return Err(ParseError::Truncated { offset: pos as usize }.to_string());
             }
             let mut full_plain = vec![0u8; aligned_total];
@@ -137,17 +153,10 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
             if aligned_total > 16 {
                 file.read_exact(&mut full_plain[16..])
                     .map_err(|e| e.to_string())?;
-                // Continuar CBC usando el bloque cifrado previo como IV
-                // (leemos el bloque cifrado anterior antes de descifrar)
-                file.seek(SeekFrom::Start(pos + 16))
-                    .map_err(|e| e.to_string())?;
-                let mut enc_all = vec![0u8; aligned_total];
-                file.read_exact(&mut enc_all).map_err(|e| e.to_string())?;
-                aes.decrypt_cbc(&iv, &mut enc_all);
-                full_plain = enc_all;
+                // Continuar CBC directamente usando el primer bloque cifrado como IV
+                aes.decrypt_cbc(&first_ct, &mut full_plain[16..]);
             }
             let header_buf = full_plain[4..total_plain].to_vec();
-            let head_end = pos + 16 + aligned_total as u64;
             (head_crc, vint_len, header_buf, head_end)
         } else {
             let mut prefix = [0u8; 14]; // 4 bytes CRC + hasta 10 bytes vint header_size
@@ -468,6 +477,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                     probe: false,
                     extra_dist,
                     unpacked_size,
+                    unknown_unp_size: (file_flags & FHFL_UNPUNKNOWN) != 0,
                     packed_size: data_size,
                     crc32: file_crc,
                     blake2sp: blake2sp_hash,
@@ -624,5 +634,66 @@ mod tests {
         assert_eq!(arch.entries[0].name, "a.txt");
         assert_eq!(arch.entries[0].unpacked_size, 4);
         assert_eq!(arch.entries[0].method, 0);
+        assert!(!arch.entries[0].unknown_unp_size);
+    }
+
+    #[test]
+    fn stream_rar5_sets_unknown_unp_size_flag() {
+        let mut rar = Vec::new();
+        rar.extend_from_slice(&crate::headers5::RAR5_SIGNATURE);
+        rar.extend_from_slice(&build_block(HEAD5_MAIN, 0, &[0u8]));
+
+        let payload = b"hola";
+        let mut fbody = Vec::new();
+        push_vint(&mut fbody, FHFL_UNPUNKNOWN);
+        push_vint(&mut fbody, 0);
+        push_vint(&mut fbody, 0);
+        push_vint(&mut fbody, 0);
+        push_vint(&mut fbody, 0);
+        push_vint(&mut fbody, 5);
+        fbody.extend_from_slice(b"b.txt");
+        let mut fh = Vec::new();
+        push_vint(&mut fh, HEAD5_FILE);
+        push_vint(&mut fh, HFL_DATA);
+        push_vint(&mut fh, payload.len() as u64);
+        fh.extend_from_slice(&fbody);
+        let mut sized = Vec::new();
+        push_vint(&mut sized, fh.len() as u64);
+        sized.extend_from_slice(&fh);
+        let c = crc32(&sized);
+        rar.extend_from_slice(&c.to_le_bytes());
+        rar.extend_from_slice(&sized);
+        rar.extend_from_slice(&payload[..]);
+        rar.extend_from_slice(&build_block(HEAD5_ENDARC, 0, &[0u8]));
+
+        let path = std::env::temp_dir().join("otterunrar_test_unknown_size.rar");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&rar).unwrap();
+        }
+        let mut f = File::open(&path).unwrap();
+        let arch = parse_rar5_file(&mut f, None).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(arch.entries.len(), 1);
+        assert!(arch.entries[0].unknown_unp_size);
+    }
+
+    #[test]
+    fn stream_rar5_rejects_oversized_header() {
+        let mut rar = Vec::new();
+        rar.extend_from_slice(&crate::headers5::RAR5_SIGNATURE);
+        rar.extend_from_slice(&0u32.to_le_bytes());
+        push_vint(&mut rar, 0x200000);
+        rar.extend_from_slice(&[0u8; 16]);
+
+        let path = std::env::temp_dir().join("otterunrar_test_oversized_hdr.rar");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&rar).unwrap();
+        }
+        let mut f = File::open(&path).unwrap();
+        let err = parse_rar5_file(&mut f, None).err().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("demasiado grande"));
     }
 }

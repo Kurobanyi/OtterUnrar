@@ -155,6 +155,156 @@ pub fn relative(value: &str) -> Result<u64, String> {
         .saturating_sub(total))
 }
 
+// Fechas UTC, igual que en -ta y -tb. El año máximo se comprueba
+// antes de buscar el primer día de cada mes.
+fn archive_stamp(mask: &str, now: u64, sequence: u64) -> Result<(String, bool), String> {
+    let days = now / 86400;
+    let mut year = 1970;
+    while year < 9999 && timestamp(year + 1, 1, 1, 0, 0, 0).unwrap() <= now {
+        year += 1;
+    }
+    if now > timestamp(9999, 12, 31, 23, 59, 59).unwrap() {
+        return Err("Fecha fuera de rango".into());
+    }
+    let first = |y, m| timestamp(y, m, 1, 0, 0, 0).unwrap() / 86400;
+    let month = (1..=12).rev().find(|&m| first(year, m) <= days).unwrap();
+    let day = days - first(year, month) + 1;
+    let weekday = (days + 3) % 7;
+    let ordinal = days - first(year, 1);
+    let mut monday = ordinal as i64 - weekday as i64;
+    if monday < -3 {
+        monday += (first(year, 1) - first(year - 1, 1)) as i64;
+    }
+    let week = 1 + (monday + 3) / 7;
+    let months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let names = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let mut result = String::new();
+    let mut numbered = false;
+    let mut minutes = false;
+    let mut quoted = false;
+    let mut chars = mask.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '{' || ch == '}' {
+            quoted = ch == '{';
+            continue;
+        }
+        let key = ch.to_ascii_uppercase();
+        if quoted || !"YMDHISWAENKO".contains(key) {
+            result.push(if cfg!(windows) && ch == ':' { '_' } else { ch });
+            continue;
+        }
+        let mut count = 1;
+        while chars.next_if(|c| c.to_ascii_uppercase() == key).is_some() {
+            count += 1;
+        }
+        if matches!(key, 'D' | 'Y') {
+            minutes = false;
+        }
+        if key == 'H' {
+            minutes = true;
+        }
+        let field = match key {
+            'Y' => format!("{year:04}"),
+            'M' if minutes => {
+                minutes = false;
+                format!("{:02}", now / 60 % 60)
+            }
+            'M' if count < 3 => format!("{month:02}"),
+            'D' => format!("{day:02}"),
+            'H' => format!("{:02}", now / 3600 % 24),
+            'I' => format!("{:02}", now / 60 % 60),
+            'S' => format!("{:02}", now % 60),
+            'W' => format!("{week:02}"),
+            'A' => (weekday + 1).to_string(),
+            'E' => format!("{:03}", ordinal + 1),
+            'N' => {
+                numbered = true;
+                result.push_str(&format!("{sequence:0count$}"));
+                continue;
+            }
+            'M' | 'O' | 'K' => {
+                let text = if key == 'K' {
+                    names[weekday as usize]
+                } else {
+                    months[month as usize - 1]
+                };
+                result.push_str(&text[..text.len().min(count)]);
+                continue;
+            }
+            _ => unreachable!(),
+        };
+        result.push_str(&field[field.len().saturating_sub(count)..]);
+    }
+    if quoted || result.contains(['/', '\\']) {
+        return Err("Máscara -ag inválida".into());
+    }
+    Ok((result, numbered))
+}
+
+fn archive_name(name: &str, mask: Option<&str>) -> Result<String, String> {
+    let path = Path::new(name);
+    let Some(mask) = mask else {
+        if path.extension().is_none() && !path.exists() && path.with_extension("rar").is_file() {
+            return Ok(path.with_extension("rar").to_string_lossy().into_owned());
+        }
+        return Ok(name.to_owned());
+    };
+    let prefix = mask.starts_with('+');
+    let mask = mask.strip_prefix('+').unwrap_or(mask);
+    let mask = if mask.is_empty() {
+        "yyyymmddhhmmss"
+    } else {
+        mask
+    };
+    let stem = path
+        .file_stem()
+        .ok_or("Falta el nombre de archivo para -ag")?
+        .to_string_lossy();
+    let ext = path
+        .extension()
+        .map_or("rar", |ext| ext.to_str().unwrap_or_default());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut last = None;
+    for number in 1..=u64::MAX {
+        let (stamp, numbered) = archive_stamp(mask, now, number)?;
+        let file = if prefix {
+            format!("{stamp}{stem}.{ext}")
+        } else {
+            format!("{stem}{stamp}.{ext}")
+        };
+        let candidate = path.with_file_name(file);
+        if !numbered || !candidate.try_exists().map_err(|e| e.to_string())? {
+            return Ok(last.unwrap_or(candidate).to_string_lossy().into_owned());
+        }
+        last = Some(candidate);
+    }
+    Err("Numeración -ag agotada".into())
+}
+
 pub fn destination(archive: &str, base: PathBuf, ad: &str) -> PathBuf {
     let path = Path::new(archive);
     let parent = path
@@ -173,6 +323,24 @@ pub fn destination(archive: &str, base: PathBuf, ad: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nombres_por_fecha() {
+        let now = timestamp(2024, 2, 29, 15, 8, 2).unwrap();
+        assert_eq!(
+            archive_stamp("YYYYMMDD-HHMMSS", now, 1).unwrap(),
+            ("20240229-150802".into(), false)
+        );
+        assert_eq!(
+            archive_stamp("{mes}MMM-YY-KKK-A-EEE-WW-NNN", now, 7).unwrap(),
+            ("mesFeb-24-Thu-4-060-09-007".into(), true)
+        );
+        assert_eq!(
+            archive_stamp("{N}N", now, 12).unwrap(),
+            ("N12".into(), true)
+        );
+        assert!(archive_stamp("YY/MM", now, 1).is_err());
+    }
+
     #[test]
     fn checked_dates_and_sizes() {
         assert_eq!(date("19700101").unwrap(), 0);
@@ -193,6 +361,7 @@ pub struct Command {
     pub dest: PathBuf,
     pub password: Option<String>,
     pub threads: usize,
+    pub seconds: u64,
     pub silent: bool,
     pub stderr: bool,
     pub stdin: bool,
@@ -204,12 +373,14 @@ impl Command {
             flat: cmd == "e",
             ..Default::default()
         };
+        let mut seconds = 0;
         let mut password = None;
         let mut threads = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(4);
         let mut dest = None;
         let mut ad = "";
+        let mut generate = None;
         let mut scan = true;
         let mut lists = true;
         let mut positional = Vec::new();
@@ -246,7 +417,19 @@ impl Command {
                 "-ol-" => opts.skip_links = true,
                 "-mes" => opts.skip_encrypted = true,
                 "-kb" => opts.keep_broken = true,
-                v if v.starts_with("-limd") => opts.disk_limit = Some(size(&a[5..])?),
+                v if v.starts_with("-limd") || v.starts_with("-limm") => {
+                    let bytes = size(&a[5..])?;
+                    let limit = (bytes != 0).then_some(bytes);
+                    if v.starts_with("-limd") {
+                        opts.disk_limit = limit;
+                    } else {
+                        opts.memory_limit = limit;
+                    }
+                }
+                v if v.starts_with("-limt") => {
+                    seconds = a[5..].parse().map_err(|_| "Use -limt<segundos>")?;
+                }
+                v if v.starts_with("-ag") => generate = Some(&a[3..]),
                 "-ad" => ad = "-ad",
                 "-ad1" => ad = "-ad1",
                 "-ad2" => ad = "-ad2",
@@ -319,10 +502,20 @@ impl Command {
                 _ => return Err(format!("Opción desconocida: {a}")),
             }
         }
+        if let Some(name) = stdin {
+            if generate.is_some() {
+                return Err("No se puede combinar -si con -ag".into());
+            }
+            positional.insert(0, name);
+        }
+        let (&archive, mut patterns) = positional.split_first().ok_or("Falta el archivo RAR")?;
+        let archive = if stdin.is_some() {
+            archive.to_owned()
+        } else {
+            archive_name(archive, generate)?
+        };
         if matches!(ad, "-ad" | "-ad1") {
-            let name = stdin
-                .or_else(|| positional.first().copied())
-                .unwrap_or_default();
+            let name = &archive;
             if Path::new(name)
                 .file_stem()
                 .is_some_and(|v| v == "." || v == "..")
@@ -330,10 +523,6 @@ impl Command {
                 return Err("Nombre de subdirectorio inválido".into());
             }
         }
-        if let Some(name) = stdin {
-            positional.insert(0, name);
-        }
-        let (&archive, mut patterns) = positional.split_first().ok_or("Falta el archivo RAR")?;
         if matches!(cmd, "x" | "e") && dest.is_none() {
             if let Some(last) = patterns
                 .last()
@@ -348,10 +537,11 @@ impl Command {
         }
         Ok(Self {
             options: opts,
-            archive: archive.into(),
-            dest: destination(archive, dest.unwrap_or_else(|| PathBuf::from(".")), ad),
+            dest: destination(&archive, dest.unwrap_or_else(|| PathBuf::from(".")), ad),
+            archive,
             password,
             threads,
+            seconds,
             silent,
             stderr,
             stdin: stdin.is_some(),
@@ -409,6 +599,7 @@ pub struct Info<'a> {
     encrypted: bool,
     solid: bool,
     link: bool,
+    reference: Option<(&'static str, &'a str)>,
 }
 
 pub trait FileInfo {
@@ -433,6 +624,7 @@ impl FileInfo for OldFileEntry {
             encrypted: self.is_encrypted,
             solid: self.is_solid,
             link: self.is_link,
+            reference: None,
         }
     }
 }
@@ -455,6 +647,10 @@ impl FileInfo for StreamEntry {
             encrypted: self.is_encrypted,
             solid: self.is_solid,
             link: self.is_link,
+            reference: self
+                .copy_of
+                .as_deref()
+                .map(|target| (if self.hard_link { "HARDLINK" } else { "COPY" }, target)),
         }
     }
 }
@@ -463,6 +659,7 @@ pub fn prepare<T: FileInfo>(
     cmd: &str,
     archive: &mut Vec<Entry<T>>,
     opts: &Options,
+    threads: &mut usize,
     silent: bool,
     stderr: bool,
 ) -> Option<i32> {
@@ -496,6 +693,39 @@ pub fn prepare<T: FileInfo>(
         return Some(10);
     }
     if !list {
+        if let Some(limit) = opts.memory_limit {
+            // Un trabajador reutiliza un diccionario por familia. Las
+            // referencias sólidas pueden necesitar otro para reproducir la fuente.
+            let solid = archive.iter().any(|e| e.info().solid);
+            let replay = archive.iter().any(|e| e.info().reference.is_some());
+            let mut windows = [0usize; 4];
+            for e in archive.iter().filter(|e| solid || replay || selected(e)) {
+                let f = e.info();
+                if f.method == 0 || f.item.dir {
+                    continue;
+                }
+                let (index, size) = match f.version {
+                    None => (0, f.dictionary.max(0x20000).next_power_of_two()),
+                    Some(29) => (1, super::Unpacker30::window_size(f.dictionary)),
+                    Some(20 | 26) => (2, f.dictionary.max(0x10000).next_power_of_two()),
+                    _ => (3, f.dictionary.max(0x10000).next_power_of_two()),
+                };
+                windows[index] = windows[index].max(size);
+            }
+            let mut needed = windows.iter().map(|&n| n as u64).sum::<u64>();
+            if replay && solid && matches!(cmd, "x" | "e") {
+                needed += windows[0] as u64;
+            }
+            if needed > limit {
+                if !silent {
+                    eprintln!("Límite -limm excedido. Diccionarios por trabajador: {needed} bytes");
+                }
+                return Some(15);
+            }
+            if needed > 0 {
+                *threads = (*threads as u64).min(limit / needed) as usize;
+            }
+        }
         return None;
     }
     if silent || opts.quiet {
@@ -524,6 +754,8 @@ pub fn prepare<T: FileInfo>(
             }
             let kind = if item.dir {
                 "DIR"
+            } else if let Some((kind, _)) = info.reference {
+                kind
             } else if info.link {
                 "LINK"
             } else {
@@ -548,6 +780,9 @@ pub fn prepare<T: FileInfo>(
                     "Compression: {method}\nDictionary: {}\nSolid: {}\nEncrypted: {}",
                     info.dictionary, info.solid, info.encrypted
                 )?;
+                if let Some((_, target)) = info.reference {
+                    writeln!(writer, "Target: {target}")?;
+                }
                 if let Some(time) = item.mtime {
                     writeln!(writer, "Mtime (Unix): {time}")?;
                 }

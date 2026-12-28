@@ -331,6 +331,7 @@ impl Unpacker20 {
             if ((self.wr_ptr.wrapping_sub(self.unp_ptr)) & self.win_mask) < 270
                 && self.wr_ptr != self.unp_ptr
             {
+                crate::limits::check_time()?;
                 self.flush_window(&mut out);
             }
             if inp.in_addr > inp.end() {

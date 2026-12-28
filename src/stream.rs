@@ -32,6 +32,7 @@ pub struct StreamEntry {
     pub name: String,
     pub is_dir: bool,
     pub is_link: bool,
+    pub hard_link: bool,
     pub is_solid: bool,
     pub is_encrypted: bool,
     pub crypt: Option<Crypt5Params>,
@@ -80,22 +81,23 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 /// Soporta cabeceras cifradas (`-hp` / `HEAD5_CRYPT`) si se proporciona `password`.
 pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<StreamArchive5, String> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let start = file.stream_position().map_err(|e| e.to_string())?;
 
     let mut sig = [0u8; 8];
     if read_exact_or_eof(file, &mut sig).map_err(|e| e.to_string())? < 8 || sig != RAR5_SIGNATURE {
         return Err(ParseError::NotRar5.to_string());
     }
 
-    let mut pos = 8u64;
+    let mut pos = start + 8;
     let mut entries = Vec::new();
     let mut is_solid = false;
     let mut volume_number = None;
     let mut next_volume = false;
     let mut header_key: Option<[u8; 32]> = None;
 
-    if file_len < 15 { return Err("Cabecera RAR5 truncada".into()); }
+    if file_len < start + 15 { return Err("Cabecera RAR5 truncada".into()); }
     while pos < file_len {
+        crate::limits::check_time()?;
         if file_len - pos < 7 { return Err("Cabecera RAR5 truncada".into()); }
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
 
@@ -325,7 +327,8 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
 
                 let mut is_encrypted = false;
                 let mut versioned = false;
-                let mut is_link=false;
+                let mut is_link = false;
+                let mut hard_link = false;
                 let mut copy_of = None;
                 let mut crypt_params: Option<Crypt5Params> = None;
                 let mut blake2sp_hash = None;
@@ -369,8 +372,17 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                         5 => {
                             let record = &header_buf[..rec_end];
                             let kind = read_vint(record, &mut hpos).ok_or("Redirección RAR5 truncada")?;
-                            is_link=matches!(kind,1..=3);
-                            if kind == 5 {
+                            if is_link || copy_of.is_some() || !(1..=5).contains(&kind) {
+                                return Err("Redirección RAR5 desconocida o duplicada".into());
+                            }
+                            is_link = matches!(kind, 1..=3);
+                            hard_link = kind == 4;
+                            // Las referencias se resuelven solo con entradas del RAR.
+                            // Nunca se abre la ruta indicada en el sistema de destino.
+                            if hard_link || kind == 5 {
+                                if data_size != 0 {
+                                    return Err("Referencia RAR5 con datos propios".into());
+                                }
                                 read_vint(record, &mut hpos).ok_or("Referencia RAR5 truncada")?;
                                 let len = read_vint(record, &mut hpos).ok_or("Falta nombre RAR5")?;
                                 let len = usize::try_from(len).map_err(|_| "Nombre demasiado largo")?;
@@ -432,6 +444,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                 entries.push(StreamEntry {
                     name,
                     is_link,
+                    hard_link,
                     is_dir: (file_flags & FHFL_DIRECTORY) != 0,
                     is_solid: entry_solid,
                     is_encrypted,

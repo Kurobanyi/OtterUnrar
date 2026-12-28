@@ -29,7 +29,18 @@ impl<'a> BitInput<'a> {
         }
     }
 
-    pub fn stream(reader: &'a mut dyn Read) -> Self {
+    // Las entradas pequeñas caben en el búfer del trabajador. No hace
+    // falta reservar ni inicializar 256 KiB para cada una.
+    pub fn packed(reader: &'a mut dyn Read, size: u64, buf: &'a mut [u8]) -> Result<Self, String> {
+        if size > buf.len() as u64 {
+            return Ok(Self::stream(reader));
+        }
+        let bytes = &mut buf[..size as usize];
+        reader.read_exact(bytes).map_err(|err| err.to_string())?;
+        Ok(Self::new(bytes))
+    }
+
+    fn stream(reader: &'a mut dyn Read) -> Self {
         let mut input = Self::new(&[]);
         input.buf = Cow::Owned(Vec::with_capacity(256 * 1024 + 16));
         input.reader = Some(reader);
@@ -124,59 +135,21 @@ impl<'a> BitInput<'a> {
         bit_field & 0xFFFF
     }
 
-    /// Devuelve 32 bits alineados a la izquierda desde `(in_addr, in_bit)`.
+    /// Los 57 bits altos siempre son válidos, aun con siete bits de
+    /// desplazamiento. Como getbits, rellena con ceros al final del flujo.
     #[inline(always)]
-    pub fn getbits32(&self) -> u32 {
+    pub fn peek57(&self) -> u64 {
         let a = self.in_addr - self.base;
-        let mut v = if a + 4 <= self.buf.len() {
-            u32::from_be_bytes([
-                self.buf[a],
-                self.buf[a + 1],
-                self.buf[a + 2],
-                self.buf[a + 3],
-            ])
+        let v = if let Some(bytes) = self.buf.get(a..a + 8) {
+            u64::from_be_bytes(bytes.try_into().unwrap())
         } else {
-            u32::from_be_bytes([
-                self.byte_at(self.in_addr),
-                self.byte_at(self.in_addr + 1),
-                self.byte_at(self.in_addr + 2),
-                self.byte_at(self.in_addr + 3),
-            ])
-        };
-        v <<= self.in_bit;
-        if self.in_bit != 0 {
-            v |= (self.byte_at(self.in_addr + 4) as u32) >> (8 - self.in_bit);
-        }
-        v
-    }
-
-    /// Devuelve 64 bits alineados a la izquierda desde `(in_addr, in_bit)`.
-    #[inline(always)]
-    pub fn getbits64(&self) -> u64 {
-        let a = self.in_addr - self.base;
-        let mut v = if a + 8 <= self.buf.len() {
-            u64::from_be_bytes([
-                self.buf[a],
-                self.buf[a + 1],
-                self.buf[a + 2],
-                self.buf[a + 3],
-                self.buf[a + 4],
-                self.buf[a + 5],
-                self.buf[a + 6],
-                self.buf[a + 7],
-            ])
-        } else {
-            let mut b = [0u8; 8];
+            let mut b = [0; 8];
             for (i, slot) in b.iter_mut().enumerate() {
                 *slot = self.byte_at(self.in_addr + i);
             }
             u64::from_be_bytes(b)
         };
-        v <<= self.in_bit;
-        if self.in_bit != 0 {
-            v |= (self.byte_at(self.in_addr + 8) as u64) >> (8 - self.in_bit);
-        }
-        v
+        v << self.in_bit
     }
 
     #[inline]
@@ -197,13 +170,25 @@ mod tests {
         let mut stream = BitInput::stream(&mut reader);
         let mut reference = BitInput::new(&bytes);
         while reference.in_addr < bytes.len() {
-            assert_eq!(stream.getbits64(), reference.getbits64());
-            assert_eq!(stream.getbits32(), reference.getbits32());
+            assert_eq!(stream.peek57(), reference.peek57());
+            assert_eq!(stream.peek57() >> 48, reference.getbits() as u64);
             assert_eq!(stream.getbits(), reference.getbits());
             stream.addbits(37);
             reference.addbits(37);
         }
         stream.finish().unwrap();
+    }
+
+    #[test]
+    fn packed_uses_only_the_current_entry() {
+        let mut buf = [0xff; 8];
+        let data = [0x12, 0x34, 0x56];
+        let mut reader = &data[..];
+        let mut input = BitInput::packed(&mut reader, 3, &mut buf).unwrap();
+        input.addbits(4);
+        assert_eq!(input.peek57(), 0x2345600000000000);
+        input.finish().unwrap();
+        assert!(BitInput::packed(&mut &data[..], 4, &mut buf).is_err());
     }
 
     #[test]

@@ -36,9 +36,9 @@ pub(crate) struct DecodeTable {
     decode_len: [u32; 16],
     decode_pos: [u32; 16],
     quick_bits: usize,
-    quick_len: [u8; 1 << MAX_QUICK_DECODE_BITS],
-    literal: [u16; 1 << MAX_QUICK_DECODE_BITS],
-    quick_num: [u16; 1 << MAX_QUICK_DECODE_BITS],
+    // Símbolo en los bits altos, longitud en los cuatro bajos.
+    // u16::MAX indica que se necesita el árbol completo.
+    quick: [u16; 1 << MAX_QUICK_DECODE_BITS],
     decode_num: [u16; LARGEST_TABLE_SIZE],
 }
 
@@ -49,9 +49,7 @@ impl Default for DecodeTable {
             decode_len: [0; 16],
             decode_pos: [0; 16],
             quick_bits: 0,
-            quick_len: [0; 1 << MAX_QUICK_DECODE_BITS],
-            literal: [0; 1 << MAX_QUICK_DECODE_BITS],
-            quick_num: [0; 1 << MAX_QUICK_DECODE_BITS],
+            quick: [u16::MAX; 1 << MAX_QUICK_DECODE_BITS],
             decode_num: [0; LARGEST_TABLE_SIZE],
         }
     }
@@ -129,37 +127,23 @@ pub(crate) fn make_decode_tables(length_table: &[u8], dec: &mut DecodeTable, siz
         while cur_bit_length < 16 && bit_field >= dec.decode_len[cur_bit_length] {
             cur_bit_length += 1;
         }
-        dec.quick_len[code] = cur_bit_length as u8;
-        let dist = bit_field.wrapping_sub(dec.decode_len[cur_bit_length.saturating_sub(1)]);
-        let shifted = if cur_bit_length <= 16 {
-            dist >> (16 - cur_bit_length)
+        dec.quick[code] = if cur_bit_length <= dec.quick_bits {
+            let dist = bit_field.wrapping_sub(dec.decode_len[cur_bit_length - 1]);
+            let pos = (dec.decode_pos[cur_bit_length] + (dist >> (16 - cur_bit_length))) as usize;
+            let symbol = if pos < size { dec.decode_num[pos] } else { 0 };
+            symbol << 4 | cur_bit_length as u16
         } else {
-            0
+            u16::MAX
         };
-        if cur_bit_length < 16 {
-            let pos = dec.decode_pos[cur_bit_length].wrapping_add(shifted) as usize;
-            dec.quick_num[code] = if pos < size { dec.decode_num[pos] } else { 0 };
-        } else {
-            dec.quick_num[code] = 0;
-        }
-        if size == NC {
-            dec.literal[code] =
-                if cur_bit_length <= MAX_QUICK_DECODE_BITS && dec.quick_num[code] < 256 {
-                    (cur_bit_length as u16) << 8 | dec.quick_num[code]
-                } else {
-                    0
-                };
-        }
     }
 }
 
 #[inline(always)]
-pub(crate) fn decode_number(inp: &mut BitInput<'_>, dec: &DecodeTable) -> usize {
-    let bit_field = inp.getbits() & 0xFFFE;
-    if bit_field < dec.decode_len[dec.quick_bits] {
-        let code = (bit_field >> (16 - dec.quick_bits)) as usize;
-        inp.addbits(dec.quick_len[code] as usize);
-        return dec.quick_num[code] as usize;
+fn prefix(bit_field: u32, dec: &DecodeTable) -> (usize, usize) {
+    let code = (bit_field >> (16 - dec.quick_bits)) as usize;
+    let entry = dec.quick[code];
+    if entry != u16::MAX {
+        return ((entry >> 4) as usize, (entry & 15) as usize);
     }
     let mut bits = 15usize;
     for i in (dec.quick_bits + 1)..15 {
@@ -168,28 +152,81 @@ pub(crate) fn decode_number(inp: &mut BitInput<'_>, dec: &DecodeTable) -> usize 
             break;
         }
     }
-    inp.addbits(bits);
     let dist = (bit_field.wrapping_sub(dec.decode_len[bits - 1])) >> (16 - bits);
     let mut pos = (dec.decode_pos[bits] + dist) as usize;
     if pos >= dec.max_num {
         pos = 0;
     }
-    dec.decode_num[pos] as usize
+    (dec.decode_num[pos] as usize, bits)
 }
 
-#[inline]
-fn slot_to_length(inp: &mut BitInput<'_>, slot: usize) -> usize {
-    let (lbits, mut length) = if slot < 8 {
-        (0usize, 2 + slot)
-    } else {
-        let lb = slot / 4 - 1;
-        (lb, 2 + ((4 | (slot & 3)) << lb))
-    };
-    if lbits > 0 {
-        length += (inp.getbits() >> (16 - lbits)) as usize;
-        inp.addbits(lbits);
+#[inline(always)]
+pub(crate) fn decode_number(inp: &mut BitInput<'_>, dec: &DecodeTable) -> usize {
+    let (num, len) = prefix(inp.getbits() & 0xfffe, dec);
+    inp.addbits(len);
+    num
+}
+
+// Una lectura cubre el símbolo principal (15 bits), la longitud (9)
+// y el código de distancia (15). Solo las distancias largas pueden
+// necesitar una segunda lectura antes de consumir los bits bajos.
+struct Codes {
+    bits: u64,
+    used: usize,
+}
+
+impl Codes {
+    #[inline(always)]
+    fn advance(&mut self, n: usize) {
+        self.bits <<= n;
+        self.used += n;
     }
-    length
+
+    #[inline(always)]
+    fn number(&mut self, table: &DecodeTable) -> usize {
+        let (num, len) = prefix((self.bits >> 48) as u32 & 0xfffe, table);
+        self.advance(len);
+        num
+    }
+
+    #[inline(always)]
+    fn take(&mut self, n: usize) -> u64 {
+        let result = self.bits >> (64 - n);
+        self.advance(n);
+        result
+    }
+
+    #[inline(always)]
+    fn length(&mut self, slot: usize) -> usize {
+        if slot < 8 {
+            return 2 + slot;
+        }
+        let n = slot / 4 - 1;
+        2 + ((4 | (slot & 3)) << n) + self.take(n) as usize
+    }
+
+    #[inline(always)]
+    fn distance(&mut self, inp: &mut BitInput<'_>, tables: &BlockTables) -> usize {
+        let slot = self.number(&tables.dd);
+        if slot < 4 {
+            return 1 + slot;
+        }
+        let n = slot / 2 - 1;
+        let mut distance = 1 + ((2 | (slot & 1) as u64) << n);
+        if n < 4 {
+            return distance as usize + self.take(n) as usize;
+        }
+        if self.used + (n - 4) + 15 > 57 {
+            inp.addbits(self.used);
+            self.bits = inp.peek57();
+            self.used = 0;
+        }
+        if n > 4 {
+            distance += self.take(n - 4) << 4;
+        }
+        distance += self.number(&tables.ldd) as u64;
+        usize::try_from(distance).unwrap_or(usize::MAX)
+    }
 }
 
 fn read_block_header(inp: &mut BitInput<'_>, header: &mut BlockHeader) -> bool {
@@ -522,9 +559,7 @@ impl Unpacker50 {
                 return;
             }
         }
-        if src_ptr < self.win_size - MAX_INC_LZ_MATCH
-            && self.unp_ptr < self.win_size - MAX_INC_LZ_MATCH
-        {
+        if src_ptr.max(self.unp_ptr) <= self.win_size - length {
             let dst = self.unp_ptr;
             if distance >= 8 && length <= 64 && (src_ptr < dst || src_ptr - dst >= length) {
                 // Coincidencias cortas (lo habitual en texto): bloques fijos
@@ -779,72 +814,46 @@ impl Unpacker50 {
                 <= MAX_INC_LZ_MATCH
                 && self.write_border != self.unp_ptr
             {
+                crate::limits::check_time()?;
                 self.flush_buf(&mut out);
                 if self.written_file_size > self.dest_unp_size {
                     return Ok(());
                 }
             }
 
-            // Seis literales de hasta nueve bits caben en una lectura,
-            // incluso si el primer símbolo no está alineado a byte.
-            if self.unp_ptr + 6 <= self.win_size
-                && inp.in_addr + 8 <= inp.end()
-                && inp.in_addr as i64 + 8 <= block_end(&header)
-            {
-                let mut bits = inp.getbits64();
-                let mut consumed = 0;
-                for dst in &mut self.window[self.unp_ptr..self.unp_ptr + 6] {
-                    let literal =
-                        self.tables.ld.literal[(bits >> (64 - MAX_QUICK_DECODE_BITS)) as usize];
-                    if literal == 0 {
-                        break;
-                    }
-                    *dst = literal as u8;
-                    self.unp_ptr += 1;
-                    let n = (literal >> 8) as usize;
-                    bits <<= n;
-                    consumed += n;
-                }
-                if consumed != 0 {
-                    inp.addbits(consumed);
-                    continue;
-                }
-            }
-            let main_slot = decode_number(&mut inp, &self.tables.ld);
+            let mut codes = Codes {
+                bits: inp.peek57(),
+                used: 0,
+            };
+            let main_slot = codes.number(&self.tables.ld);
             if main_slot < 256 {
                 self.window[self.unp_ptr] = main_slot as u8;
                 self.unp_ptr += 1;
+                // Con un primer literal de hasta 12 bits quedan al menos
+                // 45 bits para otros cinco códigos de hasta nueve bits.
+                if codes.used <= 12
+                    && self.unp_ptr + 5 <= self.win_size
+                    && inp.in_addr + 8 <= inp.end()
+                    && inp.in_addr as i64 + 8 <= block_end(&header)
+                {
+                    for dst in &mut self.window[self.unp_ptr..self.unp_ptr + 5] {
+                        let entry = self.tables.ld.quick
+                            [(codes.bits >> (64 - MAX_QUICK_DECODE_BITS)) as usize];
+                        if entry >= 256 << 4 {
+                            break;
+                        }
+                        *dst = (entry >> 4) as u8;
+                        self.unp_ptr += 1;
+                        codes.advance((entry & 15) as usize);
+                    }
+                }
+                inp.addbits(codes.used);
                 continue;
             }
             if main_slot >= 262 {
-                let mut length = slot_to_length(&mut inp, main_slot - 262);
-                let mut distance = 1usize;
-                let dist_slot = decode_number(&mut inp, &self.tables.dd);
-                let dbits = if dist_slot < 4 {
-                    distance += dist_slot;
-                    0
-                } else {
-                    let db = dist_slot / 2 - 1;
-                    distance += (2 | (dist_slot & 1)) << db;
-                    db
-                };
-                if dbits > 0 {
-                    if dbits >= 4 {
-                        if dbits > 4 {
-                            let extra = if dbits > 36 {
-                                ((inp.getbits64() >> (68 - dbits)) as usize) << 4
-                            } else {
-                                ((inp.getbits32() >> (36 - dbits)) as usize) << 4
-                            };
-                            distance += extra;
-                            inp.addbits(dbits - 4);
-                        }
-                        distance += decode_number(&mut inp, &self.tables.ldd);
-                    } else {
-                        distance += (inp.getbits() >> (16 - dbits)) as usize;
-                        inp.addbits(dbits);
-                    }
-                }
+                let mut length = codes.length(main_slot - 262);
+                let distance = codes.distance(&mut inp, &self.tables);
+                inp.addbits(codes.used);
                 if distance > 0x100 {
                     length += 1;
                     if distance > 0x2000 {
@@ -860,6 +869,7 @@ impl Unpacker50 {
                 continue;
             }
             if main_slot == 256 {
+                inp.addbits(codes.used);
                 let mut flt = read_filter(&mut inp);
                 if self.filters.len() >= MAX_UNPACK_FILTERS {
                     self.flush_buf(&mut out);
@@ -875,6 +885,7 @@ impl Unpacker50 {
                 continue;
             }
             if main_slot == 257 {
+                inp.addbits(codes.used);
                 if self.last_length != 0 {
                     let dist = self.old_dist[0];
                     self.copy_string(self.last_length, dist);
@@ -888,8 +899,9 @@ impl Unpacker50 {
                 self.old_dist[i] = self.old_dist[i - 1];
             }
             self.old_dist[0] = distance;
-            let length_slot = decode_number(&mut inp, &self.tables.rd);
-            let length = slot_to_length(&mut inp, length_slot);
+            let length_slot = codes.number(&self.tables.rd);
+            let length = codes.length(length_slot);
+            inp.addbits(codes.used);
             self.last_length = length;
             self.copy_string(length, distance);
         }
@@ -904,13 +916,67 @@ mod copy_tests {
     use super::*;
 
     #[test]
+    fn distancias_rar7_con_y_sin_segunda_lectura() {
+        // Códigos de 7 y 4 bits para probar todos los rangos de
+        // distancia, incluso los que no caben en una máquina de 32 bits.
+        let mut t = BlockTables::default();
+        make_decode_tables(&[7; DCX], &mut t.dd, DCX);
+        make_decode_tables(&[4; LDC], &mut t.ldd, LDC);
+        for slot in 0..DCX {
+            for start in 0..8 {
+                for used in [1, 12, 24] {
+                    let n = (slot / 2).saturating_sub(1);
+                    let low = 0x2abcd12345u64 & ((1 << n) - 1);
+                    let data = (((slot as u128) << n | low as u128)
+                        << (128 - start - used - 7 - n))
+                        .to_be_bytes();
+                    let mut input = BitInput::new(&data);
+                    input.addbits(start);
+                    let mut codes = Codes {
+                        bits: input.peek57(),
+                        used: 0,
+                    };
+                    codes.advance(used);
+                    let distance = codes.distance(&mut input, &t);
+                    let base = if slot < 4 {
+                        slot as u64
+                    } else {
+                        (2 | (slot as u64 & 1)) << n
+                    };
+                    assert_eq!(
+                        distance,
+                        usize::try_from(base + low + 1).unwrap_or(usize::MAX)
+                    );
+                    input.addbits(codes.used);
+                    assert_eq!(input.in_addr * 8 + input.in_bit, start + used + 7 + n);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn copy_string_coincide_con_la_copia_byte_a_byte() {
         let mut u = Unpacker50::new(0x20000);
         let size = u.win_size;
         let base: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         u.first_win_done = true;
         for unp in [0, 5, 100, 5000, size - MAX_INC_LZ_MATCH - 1, size - 3] {
-            for distance in [1, 2, 7, 8, 9, 15, 16, 63, 64, 100, size - 40, size - 9, size - 3, size] {
+            for distance in [
+                1,
+                2,
+                7,
+                8,
+                9,
+                15,
+                16,
+                63,
+                64,
+                100,
+                size - 40,
+                size - 9,
+                size - 3,
+                size,
+            ] {
                 for length in (2..80).chain([300, 4099]) {
                     u.window.copy_from_slice(&base);
                     u.unp_ptr = unp;
@@ -921,7 +987,10 @@ mod copy_tests {
                         expected[(unp + i) % size] = expected[from];
                     }
                     u.copy_string(length, distance);
-                    assert!(u.window == expected, "unp={unp} dist={distance} len={length}");
+                    assert!(
+                        u.window == expected,
+                        "unp={unp} dist={distance} len={length}"
+                    );
                 }
             }
         }

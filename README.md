@@ -17,16 +17,17 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 
 ## Compatibilidad
 
+- Para los autoextraíbles se busca una firma RAR 1.5–4.x o RAR5 en los primeros 4 MiB del primer archivo abierto. El prefijo nunca se ejecuta.
 - Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `OtterUnrar x ejemplo.part01.rar`.
 - El lector de cabeceras antiguas reconoce la firma RAR 1.4, comprueba la suma rotativa de 16 bits y utiliza el descompresor RAR 1.5 para v13. Los nombres OEM se interpretan como UTF-8 con sustitución.
 - RAR3 incluye seis filtros estándar y un intérprete experimental de bytecode histórico. Cada entrada tiene un límite de 25 millones de instrucciones. Se rechazan programas truncados o con checksum incorrecto.
 - Los datos comprimidos y almacenados se leen en bloques de 256 KiB. El lector conserva el estado del cifrado entre bloques y valida las partes intermedias antes de descifrarlas. El consumo total de RAM incluye también diccionarios, modelos PPMd y filtros. Se rechazan diccionarios RAR5 de más de 1 GiB y cabeceras mayores de 2 MiB menos un byte.
 - `t`, `x` y `e` distribuyen entradas independientes entre los hilos disponibles, con un máximo predeterminado de cuatro. `-mt1` a `-mt64` permiten fijar el máximo. Los diccionarios RAR5 simultáneos se limitan a 1 GiB en conjunto. Los filtros, el modelo PPMd y los búferes consumen memoria adicional.
-- Los archivos sólidos y las referencias de copia conservan el orden. En extracción, los nombres de destino repetidos también se procesan en serie. Los hilos no dividen una entrada individual. `p` escribe secuencialmente.
+- Los archivos sólidos conservan el orden. Las referencias de copia y los enlaces físicos RAR5 a archivos previos se extraen como copias independientes, incluso si el original queda fuera de la selección. Se leen los datos del RAR sin abrir el destino indicado por el enlace. En archivos no sólidos se pueden procesar en paralelo. En extracción, los nombres de destino repetidos también se procesan en serie. Los hilos no dividen una entrada individual. `p` escribe secuencialmente.
 - `x` y `e` escriben cada archivo en un temporal del directorio de destino y lo publican después de comprobar el tamaño y los hashes disponibles. Por defecto se reemplazan los archivos existentes. `-o-` conserva los existentes y requiere soporte de enlaces físicos para publicar archivos nuevos. `-o+` permite reemplazarlos. El cambio se aplica por archivo, no al directorio completo.
 - `-n<patrón>` incluye nombres y `-x<patrón>` los excluye. Se admiten `*` y `?`, distinguiendo mayúsculas. Un patrón sin separador se aplica al nombre final. Usa comillas para evitar que el intérprete de comandos expanda los patrones. En `x` y `e` se interpreta el último argumento sin comodines como destino. Usa `-n` para elegir un archivo concreto.
 - `-ad` añade un subdirectorio con el nombre del RAR. `-ep` elimina las rutas. `-idq` y `-inul` silencian confirmaciones. `-p-` desactiva la contraseña. `-y` se acepta para scripts sin interacción.
-- La comparación con UnRAR 7.30 coincidió en 109 de los 110 casos originales y en los dos nuevos archivos de cuatro entradas. El port rechaza `as-vm-1-trigger.rar` por un filtro RAR3 truncado. En esta muestra UnRAR 7.30 anuncia 8 bytes y devuelve cero bytes con estado de éxito. Se mantiene la comprobación del bytecode, el tamaño y el CRC.
+- La verificación y los bytes de salida de `p` coincidieron con UnRAR 7.30 en 115 de 116 muestras seleccionadas que UnRAR pudo procesar. Incluyen dos autoextraíbles y dos archivos con enlaces físicos. La selección excluye 15 casos en que la referencia devolvió error. El port rechaza `as-vm-1-trigger.rar` por un filtro RAR3 truncado. En esta muestra UnRAR 7.30 anuncia 8 bytes y devuelve cero bytes con estado de éxito. Se mantiene la comprobación del bytecode, el tamaño y el CRC.
 - `lb` muestra solo los nombres y `v` equivale a `l`. Usa `--` para cerrar la lista de opciones, `--help` para consultar el uso y `--version` para ver la versión de Cargo.
 
 ## Uso
@@ -48,10 +49,12 @@ cargo build --release
 | Uso | Opciones |
 | --- | --- |
 | Listados | `lb` y `vb` muestran nombres. `lt` y `vt` incluyen tamaño, CRC, diccionario, cifrado, modo sólido y fecha disponible. `l`, `v`, `la` y `va` comparten un listado de entradas, sin cabeceras de servicio. |
+| Nombre del RAR | Si no se encuentra un nombre sin extensión se prueba con `.rar`. `-agYYYYMMDD` añade la fecha UTC antes de la extensión. `-ag+` pone la marca antes del nombre. `-agNN` elige el último número consecutivo desde 01. Se admiten literales entre llaves, nombres de mes y día en inglés y fechas sin separadores de ruta. |
 | Destino | `-opRUTA` indica el destino. `-ad` crea un subdirectorio dentro del destino, `-ad1` junto al RAR y `-ad2` usa directamente el directorio del RAR. `-apRUTA` y `-ep4RUTA` quitan el prefijo indicado del nombre extraído. |
 | Colisiones | `-or` conserva el original y añade un sufijo como `(1)` antes de la extensión. Requiere enlaces físicos. `-cl` y `-cu` convierten los nombres a minúsculas y mayúsculas. |
 | Listas | `@lista`, `-n@lista` y `-x@lista` leen patrones UTF-8, uno por línea. `-n@` y `-x@` leen desde stdin. `-@` desactiva las listas y `-@+` vuelve a activarlas. |
 | Tamaño | `-sl4k` selecciona menos de 4096 bytes. `-sm2M` selecciona más de 2 000 000 bytes. Las unidades k, m, g y t son binarias, las mayúsculas son decimales. `-limd` limita la suma de tamaños de los archivos que se escribirán, sin contar temporales de stdin ni el espacio de metadatos. |
+| Límites | `-limm64m` limita los diccionarios simultáneos a 64 MiB. Reduce los trabajadores según el peor caso previsto o rechaza la operación si no cabe uno. El proceso consume RAM adicional para datos, PPMd, filtros y metadatos. `-limt30` fija un plazo de 30 segundos comprobado al leer cabeceras y datos y al vaciar ventanas. No interrumpe una llamada bloqueada. Los tres límites admiten 0 para desactivarlos y devuelven el código 15 si se exceden. |
 | Fechas | `-ta20250101` y `-tb20260101` seleccionan modificaciones desde el primer instante, incluido, hasta el segundo, excluido. Admite hasta YYYYMMDDHHMMSS. `-tn2d` y `-to4h` comparan antigüedad en semanas, días, horas, minutos o segundos. Se usa UTC, incluso para marcas DOS sin zona horaria. |
 | Actualización | `-tsm` restaura la fecha de modificación y `-tsm-` la desactiva. `-u` escribe archivos nuevos o más recientes. `-f` solo actualiza los existentes si la copia archivada es más reciente. Ambos conservan la fecha al escribir. Si falta la fecha se conserva el destino existente. |
 | Versiones | `-ver` extrae todas las versiones con los sufijos históricos. `-ver2` selecciona la segunda versión y elimina el sufijo al extraer. |
@@ -62,16 +65,41 @@ Ejemplos para seleccionar versiones y limitar la salida:
 
 ```bash
 OtterUnrar lt archivo.rar
-OtterUnrar x -or -tsm -limd2g -opsalida archivo.rar @seleccion.txt
+OtterUnrar x -or -tsm -limd2g -limm256m -limt120 -opsalida archivo.rar @seleccion.txt
 OtterUnrar x -ver2 archivo.rar versiones/
 OtterUnrar t -si < archivo.rar
 ```
 
-La compatibilidad de opciones es parcial. No se han implementado, entre otras, la generación de nombres con `-ag`, la eliminación automática con `-da`, la restauración de propietarios ni los límites de memoria y tiempo de UnRAR. Las opciones desconocidas producen un error.
+La compatibilidad de opciones es parcial. No se han implementado, entre otras, la eliminación automática con `-da`, la restauración de propietarios con `-ow` ni la creación de enlaces simbólicos con `-ol`. Las opciones desconocidas producen un error.
 
 ## Binarios
 
 [GitHub Actions](https://github.com/Kurobanyi/unrar-rs/actions/workflows/ci.yml) ejecuta las pruebas con ambas configuraciones y genera binarios optimizados para Linux y macOS (x86-64 y ARM64) y Windows (x86-64). Cada paquete incluye la licencia y los avisos de terceros. Los paquetes de Linux incluyen también la salida de `bench 32`.
+
+## RAR5 con texto y archivos pequeños
+
+Se comparó el binario de `583e4bc` con el nuevo lector de bits y UnRAR 7.30. La tabla muestra **medianas en milisegundos** de nueve rondas, tras una de calentamiento, con rotación del orden. Se usó Linux x86-64, AMD EPYC 9V74 con cuota de dos CPU, Rust 1.101.0 en modo `release` y un trabajador para ambos binarios Rust. UnRAR usó su configuración predeterminada. Cada extracción se hizo en un directorio vacío y se comprobaron nombres y SHA-256 fuera del cronómetro. [Tiempos de todas las rondas](bench/short-match-results.txt).
+
+| Carga | Operación | UnRAR 7.30 | Rust `583e4bc` | Rust actualizado |
+| --- | --- | ---: | ---: | ---: |
+| 420 000 registros JSON | Verificar | 118,29 | 157,53 | 90,34 |
+| 420 000 registros JSON | Extraer | 133,05 | 193,41 | 130,09 |
+| Palabras repetidas | Verificar | 120,40 | 194,55 | 95,04 |
+| Palabras repetidas | Extraer | 134,39 | 204,03 | 152,94 |
+| 3 000 archivos de 4 KiB | Verificar | 78,02 | 93,84 | 58,65 |
+| 3 000 archivos de 4 KiB | Extraer | 706,18 | 729,51 | 628,59 |
+| 128 MiB con bloques repetidos de 2 KiB | Verificar | 88,17 | 25,31 | 25,53 |
+| 128 MiB con bloques repetidos de 2 KiB | Extraer | 115,60 | 44,75 | 47,63 |
+
+Se repitió la carga de 128 MiB con 25 rondas. La extracción pasó de 48,48 a 47,66 ms, invirtiendo el resultado de las nueve rondas. La verificación pasó de 26,18 a 28,13 ms. No se observó una mejora consistente en esta carga.
+
+La verificación mide lectura, descompresión e integridad. La extracción añade escritura, validación del destino y publicación de cada archivo. Los tiempos de escritura fluctuaron entre rondas. Estas muestras no establecen una ventaja universal.
+
+Para recrear las tres cargas de texto usa [text_inputs.py](bench/text_inputs.py) en un directorio nuevo y los comandos de RAR 7.30 de su cabecera. Después, desde el repositorio, indica el binario anterior y la ruta del RAR.
+
+```bash
+python3 bench/scaling.py /ruta/logs04.rar --baseline /ruta/583e4bc --threads 1 --runs 9
+```
 
 ## Hilos y rendimiento en 2 GiB
 

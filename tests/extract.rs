@@ -256,7 +256,7 @@ fn modification_time_and_freshen() {
 #[test]
 fn disk_budget_applies_to_selected_files_before_writes() {
     let temp = Temp::new();
-    assert_eq!(temp.run(&["x", "-limd16k", STORE]).status.code(), Some(4));
+    assert_eq!(temp.run(&["x", "-limd16k", STORE]).status.code(), Some(15));
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
     assert!(temp
         .run(&["x", "-limd16k", "-n*.bin", STORE])
@@ -283,4 +283,73 @@ fn keep_broken_reports_error_and_preserves_prior_files() {
     fs::write(&file, b"original").unwrap();
     assert_eq!(temp.run(&args).status.code(), Some(4));
     assert_eq!(fs::read(file).unwrap(), b"original");
+}
+
+#[test]
+fn generated_archive_names_and_extension() {
+    let src = Temp::new();
+    let dest = Temp::new();
+    let archive = src.0.join("copia");
+    for seq in ["01", "02", "04"] {
+        fs::copy(STORE, src.0.join(format!("copia{seq}.rar"))).unwrap();
+    }
+    let result = dest.run(&["x", "-agNN", "-ad", archive.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(dest.0.join("copia02/hola.txt").exists());
+    assert!(!dest.0.join("copia04").exists());
+    let result = dest.run(&["x", "-ag+{copia}", src.0.join("01.rar").to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(dest.0.join("hola.txt").exists());
+    assert!(dest.run(&["x", "testdata/store_small"]).status.success());
+}
+
+#[test]
+fn hard_link_materializes_archived_bytes_even_if_source_is_filtered() {
+    const ARCHIVE: &str = "testdata/rar5_hardlinks.rar";
+    let out = Temp::new();
+    let original = out.0.join("data.txt");
+    fs::write(&original, "local").unwrap();
+    let result = out.run(&["x", "-nalias.txt", ARCHIVE]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&original).unwrap(), b"local");
+    assert_eq!(
+        fs::read(out.0.join("alias.txt")).unwrap(),
+        b"OtterUnrar test\n"
+    );
+    assert!(!out.0.join("copy.txt").exists());
+    let test = Command::new(env!("CARGO_BIN_EXE_OtterUnrar"))
+        .args(["t", "-mt4", ARCHIVE])
+        .output()
+        .unwrap();
+    assert!(test.status.success(), "{test:?}");
+}
+
+#[test]
+fn limits_only_charge_allocated_dictionaries() {
+    let temp = Temp::new();
+    let archive = "testdata/independent4.rar";
+    assert_eq!(temp.run(&["x", "-limm1", archive]).status.code(), Some(15));
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+    assert!(invoke(&["lb", "-limm1", archive]).status.success());
+    assert!(invoke(&["t", "-limm1", STORE]).status.success());
+    assert!(invoke(&["t", "-limt60", "-limm0", archive])
+        .status
+        .success());
+    assert_eq!(invoke(&["t", "-limt1m", archive]).status.code(), Some(1));
+}
+
+#[test]
+fn reads_sfx_prefix_across_buffer_boundary() {
+    let tmp = Temp::new();
+    let file = tmp.0.join("setup.sfx");
+    for archive in [STORE, "testdata/testfile.rar3.rar"] {
+        let mut bytes = vec![0x55; 65536 - 3];
+        bytes.extend(fs::read(archive).unwrap());
+        fs::write(&file, bytes).unwrap();
+        let expected = invoke(&["p", archive]);
+        let actual = invoke(&["p", file.to_str().unwrap()]);
+        assert!(expected.status.success() && !expected.stdout.is_empty());
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(actual.stdout, expected.stdout);
+    }
 }

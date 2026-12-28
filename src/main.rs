@@ -12,6 +12,7 @@ mod crypt_old;
 mod extract;
 mod headers5;
 mod headers_old;
+mod limits;
 mod ppmd;
 mod sha1;
 mod sha256;
@@ -101,12 +102,15 @@ fn process_rar5_entry(
     stream_buf: &mut [u8],
     mut out_cb: impl FnMut(&[u8]),
 ) -> Result<(u64, u32, Option<[u8; 32]>), String> {
+    limits::check_time()?;
     let mut crc = 0xFFFF_FFFFu32;
     let mut blake = entry.blake2sp.map(|_| Blake2sp::new());
     let mut written = 0u64;
 
     let mut sink = |chunk: &[u8]| {
-        crc = crc32_update(crc, chunk);
+        if entry.crc32.is_some() {
+            crc = crc32_update(crc, chunk);
+        }
         if let Some(ref mut b) = blake {
             b.update(chunk);
         }
@@ -155,7 +159,7 @@ fn process_rar5_entry(
             *unpacker = None;
         }
         let decoder = unpacker.get_or_insert_with(|| Unpacker50::new(entry.dict_size));
-        let mut input = bit_input::BitInput::stream(&mut reader);
+        let mut input = bit_input::BitInput::packed(&mut reader, entry.packed_size, stream_buf)?;
         let result = decoder.unpack_entry(
             &mut input,
             entry.unpacked_size,
@@ -167,6 +171,7 @@ fn process_rar5_entry(
         result?;
     }
 
+    limits::check_time()?;
     let mut final_crc = crc ^ 0xFFFF_FFFF;
     let mut final_blake = blake.map(Blake2sp::finalize);
     if let Some(ref hk) = hash_key_for_mac {
@@ -227,6 +232,7 @@ fn process_old_entry(
     stream_buf: &mut [u8],
     mut out_cb: impl FnMut(&[u8]),
 ) -> Result<(u64, u32), String> {
+    limits::check_time()?;
     let mut crc = 0xFFFF_FFFFu32;
     let mut checksum = 0u16;
     let mut written = 0u64;
@@ -262,7 +268,7 @@ fn process_old_entry(
     if entry.method == 0 {
         copy_stored(&mut reader, stream_buf, entry.unpacked_size, &mut sink)?;
     } else {
-        let mut input = bit_input::BitInput::stream(&mut reader);
+        let mut input = bit_input::BitInput::packed(&mut reader, entry.packed_size, stream_buf)?;
         if !entry.is_solid {
             if unpacker15
                 .as_ref()
@@ -299,6 +305,7 @@ fn process_old_entry(
         result?;
     }
 
+    limits::check_time()?;
     Ok((
         written,
         if entry.old_checksum {
@@ -309,17 +316,51 @@ fn process_old_entry(
     ))
 }
 
+// Deja el cursor en la firma. Los desplazamientos de datos posteriores
+// siguen siendo absolutos, también cuando hay un prefijo autoextraíble.
 fn detect_format(file: &mut File) -> Result<u8, String> {
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    fn signature(bytes: &[u8]) -> Option<u8> {
+        if bytes.starts_with(&RAR5_SIGNATURE) {
+            Some(5)
+        } else if bytes.starts_with(&RAR4_SIGNATURE) {
+            Some(4)
+        } else {
+            None
+        }
+    }
     let mut sig = [0u8; 8];
     let n = file.read(&mut sig).map_err(|e| e.to_string())?;
-    if n >= 8 && sig == RAR5_SIGNATURE {
-        Ok(5)
-    } else if n >= 7 && (sig[..7] == RAR4_SIGNATURE || sig[..4] == RAR14_SIGNATURE) {
-        Ok(4)
-    } else {
-        Err("El archivo no tiene firma RAR 5.0/7.0 ni RAR 1.5-4.x".to_string())
+    file.rewind().map_err(|e| e.to_string())?;
+    if n >= 7 && sig.starts_with(&RAR14_SIGNATURE) {
+        return Ok(4);
     }
+    if let Some(fmt) = signature(&sig[..n]) {
+        return Ok(fmt);
+    }
+    // Igual que MAXSFXSIZE en UnRAR. Solo se leen bytes, sin ejecutar
+    // el prefijo, y se conservan siete para las firmas entre dos bloques.
+    const MAX_SFX: usize = 4 * 1024 * 1024;
+    let mut buf = vec![0; 64 * 1024 + 7];
+    let (mut offset, mut keep) = (0, 0);
+    while offset <= MAX_SFX {
+        limits::check_time()?;
+        let n = file.read(&mut buf[keep..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let len = n + keep;
+        for (i, bytes) in buf[..len].windows(8).take(MAX_SFX + 1 - offset).enumerate() {
+            if let Some(fmt) = signature(bytes) {
+                file.seek(SeekFrom::Start((offset + i) as u64))
+                    .map_err(|e| e.to_string())?;
+                return Ok(fmt);
+            }
+        }
+        keep = len.min(7);
+        buf.copy_within(len - keep..len, 0);
+        offset += len - keep;
+    }
+    Err("El archivo no tiene firma RAR 5.0/7.0 ni RAR 1.5-4.x".into())
 }
 
 fn print_usage() {
@@ -331,7 +372,9 @@ fn print_usage() {
     eprintln!("  -op<destino> -or -cl -cu -ad1 -ad2 -ap<ruta> -ep4<ruta> -u -f -tsm");
     eprintln!("  -sl<tamaño> -sm<tamaño> -ta<fecha> -tb<fecha> -tn<edad> -to<edad>");
     eprintln!("  @lista -n@lista -x@lista -@ -@+ -ierr -inul -ver[n]");
+    eprintln!("  -ag[+][formato] nombre por fecha UTC y número de archivo");
     eprintln!("  -si[nombre] leer RAR de stdin usando almacenamiento temporal");
+    eprintln!("  -limm<tamaño> limitar diccionarios, -limt<segundos> limitar duración");
     eprintln!("  -limd<tamaño> limitar escritura, -mes omitir cifrados, -ol- omitir enlaces, -kb conservar parciales");
     eprintln!("Uso:");
     eprintln!("  OtterUnrar l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
@@ -472,12 +515,19 @@ fn main() {
         }
         std::process::exit(1)
     });
-    std::process::exit(run(cmd, parsed));
+    if let Err(err) = limits::start(parsed.seconds) {
+        if !parsed.silent {
+            eprintln!("{err}");
+        }
+        std::process::exit(1);
+    }
+    std::process::exit(limits::exit_code(run(cmd, parsed)));
 }
 
 fn run(cmd: &str, parsed: cli::Command) -> i32 {
     let cli::Command {
         options: mut opts,
+        seconds: _,
         archive,
         dest,
         password,
@@ -541,7 +591,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 return 3;
             }
         };
-        if let Some(code) = cli::prepare(cmd, &mut archive, &opts, silent, stderr) {
+        if let Some(code) = cli::prepare(cmd, &mut archive, &opts, &mut threads, silent, stderr) {
             return code;
         }
         match cmd {
@@ -682,7 +732,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
         }
     };
 
-    if let Some(code) = cli::prepare(cmd, &mut archive, &opts, silent, stderr) {
+    if let Some(code) = cli::prepare(cmd, &mut archive, &opts, &mut threads, silent, stderr) {
         return code;
     }
     let max_window = archive
@@ -695,8 +745,11 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
     threads = threads.min(((1usize << 30) / max_window).max(1));
     match cmd {
         "t" => {
-            let dependent = archive.iter().any(|e| e.is_solid || e.copy_of.is_some());
-            if dependent {
+            // Las referencias se comprueban en orden después de verificar
+            // los datos. Solo el diccionario sólido exige decodificar en serie.
+            let solid = archive.iter().any(|e| e.is_solid);
+            let dependent = solid || archive.iter().any(|e| e.copy_of.is_some());
+            if solid {
                 threads = 1;
             }
             let results = run_entries(&archive, threads, |e, decoder, buf| {
@@ -764,27 +817,22 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 eprintln!("Error de volumen: {err}");
                 return 2;
             }
+            let solid = archive.iter().any(|e| e.is_solid);
             let items: Vec<_> = archive.iter().map(|e| e.info().item).collect();
             if let Err(e) = extract::extract(
                 &items,
                 &dest,
                 &opts,
                 threads,
-                archive.iter().any(|e| e.is_solid || e.copy_of.is_some()),
+                solid,
                 |i, unpacker, buf, sink| {
                     let e = &archive[i];
                     let mut replay = None;
                     let (source, decoder) = if let Some(name) = &e.copy_of {
+                        let state = if solid { &mut replay } else { &mut *unpacker };
                         (
-                            copy_source(
-                                &archive[..i],
-                                name,
-                                e.unpacked_size,
-                                pwd_ref,
-                                buf,
-                                &mut replay,
-                            )?,
-                            &mut replay,
+                            copy_source(&archive[..i], name, e.unpacked_size, pwd_ref, buf, state)?,
+                            state,
                         )
                     } else {
                         (e, unpacker)

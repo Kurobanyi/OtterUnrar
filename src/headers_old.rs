@@ -87,7 +87,7 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 /// Parsea las cabeceras de un archivo RAR 1.5 - 4.x en modo streaming.
 pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<OldArchive, String> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let start = file.stream_position().map_err(|e| e.to_string())?;
 
     let mut sig = [0u8; 7];
     let n = read_exact_or_eof(file, &mut sig).map_err(|e| e.to_string())?;
@@ -98,7 +98,7 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
         return Err("El archivo no tiene firma RAR 1.5-4.x".to_string());
     }
 
-    let mut pos = 7u64;
+    let mut pos = start + 7;
     let mut entries = Vec::new();
     let mut is_solid = false;
     let mut has_encrypted_headers = false;
@@ -107,8 +107,9 @@ pub fn parse_rar_old_file(file: &mut File, password: Option<&str>) -> Result<Old
     let mut next_volume = None;
 
     while pos + 7 <= file_len {
+        crate::limits::check_time()?;
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let encrypted = has_encrypted_headers && pos > 7;
+        let encrypted = has_encrypted_headers && pos > start + 7;
         let (hdr, head_end) = if encrypted {
             let Some(pwd) = password else {
                 return Err("Cabeceras cifradas RAR3/4 (-hp): pase -p<contraseña>".to_string());
@@ -315,6 +316,7 @@ fn parse_rar14(file: &mut File, main: &[u8; 7], file_len: u64) -> io::Result<Old
     let mut entries = Vec::new();
     let mut seen_file = false;
     while pos < file_len {
+        crate::limits::check_time().map_err(io::Error::other)?;
         file.seek(SeekFrom::Start(pos))?;
         let mut header = [0; 21];
         file.read_exact(&mut header)?;

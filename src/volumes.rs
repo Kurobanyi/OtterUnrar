@@ -114,6 +114,7 @@ impl Read for PackedReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut used = 0;
         while used < buf.len() {
+            crate::limits::check_time().map_err(io::Error::other)?;
             let Some(part) = self.parts.first() else {
                 break;
             };

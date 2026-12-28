@@ -61,6 +61,7 @@ if __name__ == "__main__":
     parser.add_argument("archive")
     parser.add_argument("--reference", default="unrar")
     parser.add_argument("--rust", default="target/release/OtterUnrar")
+    parser.add_argument("--baseline", help="Compare a previous Rust binary at the same thread counts")
     parser.add_argument("--root", default=None)
     parser.add_argument("--physical-cores", type=int, help="Pin to N distinct cores on Linux")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 2, 4, 8])
@@ -77,7 +78,8 @@ if __name__ == "__main__":
             parser.error(str(error))
     for action in ("t", "x"):
         programs = [[args.reference, action, "-inul", args.archive]]
-        programs += [[args.rust, action, f"-mt{n}", args.archive] for n in args.threads]
+        for binary in filter(None, [args.baseline, args.rust]):
+            programs += [[binary, action, f"-mt{n}", args.archive] for n in args.threads]
         samples = [[] for _ in programs]
         for i in range(args.runs + 1):
             for offset in range(len(programs)):

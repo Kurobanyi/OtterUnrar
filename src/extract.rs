@@ -13,6 +13,7 @@ pub struct Options {
     pub skip_encrypted: bool,
     pub keep_broken: bool,
     pub disk_limit: Option<u64>,
+    pub memory_limit: Option<u64>,
     pub auto_rename: bool,
     pub uppercase: Option<bool>,
     pub prefix: Option<String>,
@@ -161,6 +162,7 @@ fn output(
     item: &Item,
     decode: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<(), String>,
 ) -> Result<(), String> {
+    crate::limits::check_time()?;
     let tmp = path.with_file_name(format!(".otter-{}-{index}.tmp", std::process::id()));
     if tmp == path {
         return Err("Conflicto de nombre temporal".into());
@@ -193,6 +195,7 @@ fn output(
         }
         return Err(err);
     }
+    crate::limits::check_time()?;
     if let Some(t) = item
         .mtime
         .filter(|_| options.restore_time || options.newer || options.freshen)
@@ -235,6 +238,7 @@ pub fn extract<S: Default>(
     let mut jobs = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     for (i, item) in items.iter().enumerate() {
+        crate::limits::check_time()?;
         let selected = options
             .output_name(item.name, item.versioned)
             .filter(|name| options.selected(name, item.size, item.mtime));
@@ -340,7 +344,7 @@ pub fn extract<S: Default>(
             if target.is_some() {
                 budget = budget
                     .checked_sub(items[*i].size)
-                    .ok_or("Se excede el límite de escritura -limd")?;
+                    .ok_or_else(|| crate::limits::exceeded("Se excede el límite de escritura -limd"))?;
             }
         }
     }

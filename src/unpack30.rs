@@ -388,8 +388,12 @@ pub struct Unpacker30 {
 }
 
 impl Unpacker30 {
+    pub fn window_size(win_size: usize) -> usize {
+        win_size.max(FILTER_BLOCK_LIMIT30 + 288).next_power_of_two()
+    }
+
     pub fn new(win_size: usize) -> Self {
-        let ws = win_size.max(FILTER_BLOCK_LIMIT30 + 288).next_power_of_two();
+        let ws = Self::window_size(win_size);
         Self {
             window: vec![0u8; ws],
             win_mask: ws - 1,
@@ -832,6 +836,7 @@ impl Unpacker30 {
             if ((self.wr_ptr.wrapping_sub(self.unp_ptr)) & self.win_mask) <= 288
                 && self.wr_ptr != self.unp_ptr
             {
+                crate::limits::check_time()?;
                 self.flush_window(&mut out)?;
             }
             if self.is_ppm {

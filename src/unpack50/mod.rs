@@ -37,6 +37,7 @@ pub(crate) struct DecodeTable {
     decode_pos: [u32; 16],
     quick_bits: usize,
     quick_len: [u8; 1 << MAX_QUICK_DECODE_BITS],
+    literal: [u16; 1 << MAX_QUICK_DECODE_BITS],
     quick_num: [u16; 1 << MAX_QUICK_DECODE_BITS],
     decode_num: [u16; LARGEST_TABLE_SIZE],
 }
@@ -49,6 +50,7 @@ impl Default for DecodeTable {
             decode_pos: [0; 16],
             quick_bits: 0,
             quick_len: [0; 1 << MAX_QUICK_DECODE_BITS],
+            literal: [0; 1 << MAX_QUICK_DECODE_BITS],
             quick_num: [0; 1 << MAX_QUICK_DECODE_BITS],
             decode_num: [0; LARGEST_TABLE_SIZE],
         }
@@ -136,13 +138,17 @@ pub(crate) fn make_decode_tables(length_table: &[u8], dec: &mut DecodeTable, siz
         };
         if cur_bit_length < 16 {
             let pos = dec.decode_pos[cur_bit_length].wrapping_add(shifted) as usize;
-            dec.quick_num[code] = if pos < size {
-                dec.decode_num[pos]
-            } else {
-                0
-            };
+            dec.quick_num[code] = if pos < size { dec.decode_num[pos] } else { 0 };
         } else {
             dec.quick_num[code] = 0;
+        }
+        if size == NC {
+            dec.literal[code] =
+                if cur_bit_length <= MAX_QUICK_DECODE_BITS && dec.quick_num[code] < 256 {
+                    (cur_bit_length as u16) << 8 | dec.quick_num[code]
+                } else {
+                    0
+                };
         }
     }
 }
@@ -188,13 +194,13 @@ fn slot_to_length(inp: &mut BitInput<'_>, slot: usize) -> usize {
 
 fn read_block_header(inp: &mut BitInput<'_>, header: &mut BlockHeader) -> bool {
     inp.align_to_byte();
-    if inp.in_addr + 2 > inp.buf.len() {
+    if inp.in_addr + 2 > inp.end() {
         return false;
     }
     let block_flags = (inp.getbits() >> 8) as u8;
     inp.addbits(8);
     let byte_count = (((block_flags >> 3) & 3) + 1) as usize;
-    if byte_count == 4 {
+    if byte_count == 4 || inp.in_addr + 1 + byte_count > inp.end() {
         return false;
     }
     header.block_bit_size = ((block_flags & 7) + 1) as usize;
@@ -208,11 +214,7 @@ fn read_block_header(inp: &mut BitInput<'_>, header: &mut BlockHeader) -> bool {
     }
     header.block_size = block_size;
     let bs = block_size as u32;
-    let checksum = (0x5Au8)
-        ^ block_flags
-        ^ (bs as u8)
-        ^ ((bs >> 8) as u8)
-        ^ ((bs >> 16) as u8);
+    let checksum = (0x5Au8) ^ block_flags ^ (bs as u8) ^ ((bs >> 8) as u8) ^ ((bs >> 16) as u8);
     if checksum != saved_checksum {
         return false;
     }
@@ -267,7 +269,7 @@ fn read_tables(
     let mut table = [0u8; HUFF_TABLE_SIZEX];
     let mut i = 0usize;
     while i < table_size {
-        if inp.in_addr > inp.buf.len() {
+        if inp.in_addr > inp.end() {
             return false;
         }
         let number = decode_number(inp, &tables.bd);
@@ -441,7 +443,7 @@ fn apply_filter(
 pub struct Unpacker50 {
     window: Vec<u8>,
     win_mask: usize,
-    win_size: usize,
+    pub(crate) win_size: usize,
     unp_ptr: usize,
     wr_ptr: usize,
     prev_ptr: usize,
@@ -517,8 +519,23 @@ impl Unpacker50 {
         if src_ptr < self.win_size - MAX_INC_LZ_MATCH
             && self.unp_ptr < self.win_size - MAX_INC_LZ_MATCH
         {
-            if distance >= length {
-                self.window.copy_within(src_ptr..src_ptr + length, self.unp_ptr);
+            if distance == 1 {
+                let value = self.window[src_ptr];
+                self.window[self.unp_ptr..self.unp_ptr + length].fill(value);
+                self.unp_ptr += length;
+            } else if distance >= length {
+                self.window
+                    .copy_within(src_ptr..src_ptr + length, self.unp_ptr);
+                self.unp_ptr += length;
+            } else if length >= 32 && distance != 0 {
+                let start = self.unp_ptr;
+                self.window.copy_within(src_ptr..src_ptr + distance, start);
+                let mut done = distance;
+                while done < length {
+                    let n = done.min(length - done);
+                    self.window.copy_within(start..start + n, start + done);
+                    done += n;
+                }
                 self.unp_ptr += length;
             } else {
                 let mut dst = self.unp_ptr;
@@ -540,22 +557,10 @@ impl Unpacker50 {
         }
     }
 
-    fn write_data(&mut self, data: &[u8], out: &mut impl FnMut(&[u8])) {
-        if self.written_file_size >= self.dest_unp_size {
-            return;
-        }
-        let left = (self.dest_unp_size - self.written_file_size) as usize;
-        let to_write = data.len().min(left);
-        out(&data[..to_write]);
-        self.written_file_size += data.len() as u64;
-    }
-
     fn write_area(&mut self, start_ptr: usize, end_ptr: usize, out: &mut impl FnMut(&[u8])) {
         if end_ptr < start_ptr {
-            let tail = self.window[start_ptr..self.win_size].to_vec();
-            self.write_data(&tail, out);
-            let head = self.window[..end_ptr].to_vec();
-            self.write_data(&head, out);
+            self.write_area(start_ptr, self.win_size, out);
+            self.write_area(0, end_ptr, out);
         } else if end_ptr > start_ptr {
             if self.written_file_size >= self.dest_unp_size {
                 return;
@@ -601,26 +606,23 @@ impl Unpacker50 {
                         self.filter_src.clear();
                         self.filter_src.resize(block_length, 0);
                         if block_start < block_end || block_end == 0 {
-                            self.filter_src
-                                .copy_from_slice(&self.window[block_start..block_start + block_length]);
+                            self.filter_src.copy_from_slice(
+                                &self.window[block_start..block_start + block_length],
+                            );
                         } else {
                             let first = self.win_size - block_start;
                             self.filter_src[..first]
                                 .copy_from_slice(&self.window[block_start..self.win_size]);
-                            self.filter_src[first..]
-                                .copy_from_slice(&self.window[..block_end]);
+                            self.filter_src[first..].copy_from_slice(&self.window[..block_end]);
                         }
                         let flt = self.filters[i].clone();
                         let written = self.written_file_size;
-                        let used_dst = apply_filter(
-                            &mut self.filter_src,
-                            &mut self.filter_dst,
-                            &flt,
-                            written,
-                        );
+                        let used_dst =
+                            apply_filter(&mut self.filter_src, &mut self.filter_dst, &flt, written);
                         self.filters[i].filter_type = FILTER_NONE;
                         if let Some(is_dst) = used_dst {
-                            let left = self.dest_unp_size.saturating_sub(self.written_file_size) as usize;
+                            let left =
+                                self.dest_unp_size.saturating_sub(self.written_file_size) as usize;
                             let slice = if is_dst {
                                 &self.filter_dst[..block_length]
                             } else {
@@ -664,7 +666,7 @@ impl Unpacker50 {
 
     pub fn unpack_entry(
         &mut self,
-        packed: &[u8],
+        mut inp: &mut BitInput<'_>,
         unpacked_size: u64,
         solid: bool,
         extra_dist: bool,
@@ -689,7 +691,6 @@ impl Unpacker50 {
             return Ok(());
         }
 
-        let mut inp = BitInput::new(packed);
         let mut header = BlockHeader {
             block_size: -1,
             ..Default::default()
@@ -708,6 +709,9 @@ impl Unpacker50 {
         }
 
         loop {
+            if inp.in_addr > inp.end() || (inp.in_addr == inp.end() && inp.in_bit != 0) {
+                return Err("Bloque RAR5 truncado");
+            }
             self.unp_ptr = self.wrap_up(self.unp_ptr);
             self.first_win_done |= self.prev_ptr > self.unp_ptr;
             self.prev_ptr = self.unp_ptr;
@@ -743,7 +747,8 @@ impl Unpacker50 {
                 }
             }
 
-            if self.wrap_down(self.write_border as isize - self.unp_ptr as isize) <= MAX_INC_LZ_MATCH
+            if self.wrap_down(self.write_border as isize - self.unp_ptr as isize)
+                <= MAX_INC_LZ_MATCH
                 && self.write_border != self.unp_ptr
             {
                 self.flush_buf(&mut out);
@@ -752,6 +757,31 @@ impl Unpacker50 {
                 }
             }
 
+            // Seis literales de hasta nueve bits caben en una lectura,
+            // incluso si el primer símbolo no está alineado a byte.
+            if self.unp_ptr + 6 <= self.win_size
+                && inp.in_addr + 8 <= inp.end()
+                && inp.in_addr as i64 + 8 <= block_end(&header)
+            {
+                let mut bits = inp.getbits64();
+                let mut consumed = 0;
+                for dst in &mut self.window[self.unp_ptr..self.unp_ptr + 6] {
+                    let literal =
+                        self.tables.ld.literal[(bits >> (64 - MAX_QUICK_DECODE_BITS)) as usize];
+                    if literal == 0 {
+                        break;
+                    }
+                    *dst = literal as u8;
+                    self.unp_ptr += 1;
+                    let n = (literal >> 8) as usize;
+                    bits <<= n;
+                    consumed += n;
+                }
+                if consumed != 0 {
+                    inp.addbits(consumed);
+                    continue;
+                }
+            }
             let main_slot = decode_number(&mut inp, &self.tables.ld);
             if main_slot < 256 {
                 self.window[self.unp_ptr] = main_slot as u8;

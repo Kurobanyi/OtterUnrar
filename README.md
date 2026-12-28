@@ -20,7 +20,9 @@ Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust 
 - Los volúmenes RAR3/4 y RAR5 se abren en orden a partir de la primera parte. Mantén todas las partes en el mismo directorio y ejecuta el comando sobre la primera, por ejemplo `unrar-rs x ejemplo.part01.rar`.
 - El lector de cabeceras antiguas reconoce la firma RAR 1.4, comprueba la suma rotativa de 16 bits y utiliza el descompresor RAR 1.5 para v13. Los nombres OEM se interpretan como UTF-8 con sustitución.
 - RAR3 incluye seis filtros estándar y un intérprete experimental de bytecode histórico. Cada entrada tiene un límite de 25 millones de instrucciones. Se rechazan programas truncados o con checksum incorrecto.
-- Los datos almacenados con AES se procesan por bloques de 256 KiB, incluso cuando un volumen termina a mitad de un bloque AES. La descompresión de entradas comprimidas todavía requiere reunir los datos comprimidos en memoria.
+- Los datos comprimidos y almacenados se leen en bloques de 256 KiB. El lector conserva el estado del cifrado entre bloques y valida las partes intermedias antes de descifrarlas. El consumo total de RAM incluye también diccionarios, modelos PPMd y filtros. Se rechazan diccionarios RAR5 de más de 1 GiB y cabeceras mayores de 2 MiB menos un byte.
+- En `t`, usa `-mt1` a `-mt16` para verificar entradas independientes en paralelo. El valor predeterminado es un hilo. Cada hilo puede requerir un diccionario propio. Si hay entradas sólidas o referencias de copia, la verificación es secuencial. Los resultados siempre se imprimen en orden.
+- `lb` muestra solo los nombres y `v` equivale a `l`. Usa `--` para cerrar la lista de opciones, `--help` para consultar el uso y `--version` para ver la versión de Cargo.
 
 ## Uso
 
@@ -29,7 +31,7 @@ cargo test
 cargo build --release
 
 ./target/release/unrar-rs l archivo.rar
-./target/release/unrar-rs t archivo.rar
+./target/release/unrar-rs t -mt2 archivo.rar
 ./target/release/unrar-rs x archivo.rar destino/
 ./target/release/unrar-rs x -pclave archivo.rar destino/
 ./target/release/unrar-rs bench 256
@@ -43,15 +45,16 @@ cargo build --release
 python3 bench/compare.py --reference unrar --binary target/release/unrar-rs testdata/rar5_multiblock.rar
 ```
 
-Mediciones en Linux x86-64 con AES, SHA y PCLMUL, compilación `release` predeterminada y UnRAR 7.30. Cada caso produce 128 MiB. Los casos almacenados contienen datos pseudoaleatorios y los comprimidos repiten bloques de 2 KiB. Los volúmenes son de 32 MiB. Los tiempos incluyen la verificación y excluyen la escritura de archivos.
+Mediciones en Linux x86-64 con AES, SHA y PCLMUL, compilación `release` predeterminada y UnRAR 7.30. Cada caso produce 128 MiB. La columna anterior corresponde a `f6f3a0d`. Los casos almacenados contienen datos pseudoaleatorios y los comprimidos repiten bloques de 2 KiB. El caso mixto repite bloques pseudoaleatorios de 512 KiB y usa un diccionario de 4 MiB. Los volúmenes son de 32 MiB, salvo los de 16 MiB del caso mixto. Los tiempos corresponden a la verificación sin escribir archivos. El SHA-256 de la salida coincidió en los seis casos.
 
-| RAR5 | Rust | UnRAR | RSS Rust | RSS UnRAR |
-| --- | ---: | ---: | ---: | ---: |
-| Almacenado | 18,22 ms | 42,00 ms | 1,8 MiB | 6,7 MiB |
-| Comprimido | 25,68 ms | 78,58 ms | 37,9 MiB | 39,2 MiB |
-| Almacenado en volúmenes | 24,03 ms | 69,63 ms | 1,9 MiB | 6,8 MiB |
-| Comprimido con cabeceras cifradas | 34,87 ms | 135,83 ms | 37,9 MiB | 39,2 MiB |
-| Almacenado con cifrado en volúmenes | 57,29 ms | 153,98 ms | 1,8 MiB | 6,8 MiB |
+| RAR5 | Rust | Rust anterior | UnRAR | RSS Rust | RSS anterior | RSS UnRAR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Almacenado | 12,00 ms | 11,93 ms | 36,56 ms | 1,9 MiB | 1,8 MiB | 6,7 MiB |
+| Comprimido | 23,02 ms | 27,85 ms | 78,17 ms | 33,9 MiB | 37,8 MiB | 39,2 MiB |
+| Almacenado en volúmenes | 14,96 ms | 15,42 ms | 71,17 ms | 1,9 MiB | 1,8 MiB | 6,8 MiB |
+| Comprimido con cabeceras cifradas | 32,91 ms | 38,87 ms | 135,56 ms | 33,9 MiB | 37,9 MiB | 39,2 MiB |
+| Almacenado con cifrado en volúmenes | 47,12 ms | 46,19 ms | 143,25 ms | 1,9 MiB | 1,8 MiB | 6,8 MiB |
+| Mixto comprimido y cifrado en cinco partes | 293,98 ms | 610,68 ms | 359,24 ms | 5,9 MiB | 73,8 MiB | 11,1 MiB |
 
 ## Benchmarks históricos medidos vs UnRAR 7.2.4 C++
 

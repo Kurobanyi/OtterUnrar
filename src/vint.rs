@@ -13,9 +13,10 @@ pub fn read_vint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     for _ in 0..10 {
         let b = *buf.get(*pos)?;
         *pos += 1;
-        if shift < 64 {
-            result |= ((b & 0x7F) as u64) << shift;
+        if shift == 63 && b > 1 {
+            return None;
         }
+        result |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
             return Some(result);
         }

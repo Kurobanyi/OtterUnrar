@@ -70,67 +70,77 @@ impl<T> Deref for Entry<T> {
     }
 }
 
+// Lee hasta llenar el búfer, aun si un bloque cifrado cruza varios volúmenes.
+type Transform = Box<dyn FnMut(&mut [u8])>;
+
+pub struct PackedReader<'a> {
+    transform: Option<Transform>,
+    alignment: usize,
+    parts: &'a [Segment],
+    current: Option<(File, u64, PackedHash)>,
+}
+
 impl<T> Entry<T> {
-    pub fn copy_packed(&self, buf: &mut [u8], mut sink: impl FnMut(&mut [u8])) -> io::Result<()> {
-        if buf.is_empty() {
-            return Err(io::ErrorKind::InvalidInput.into());
+    pub fn reader(&self) -> PackedReader<'_> {
+        PackedReader {
+            transform: None,
+            alignment: 1,
+            parts: &self.segments,
+            current: None,
         }
-        // Un límite entre volúmenes puede caer a mitad de un bloque CBC.
-        let mut used = 0;
-        for part in &self.segments {
-            if part.size == 0 {
-                continue;
-            }
-            let mut file = File::open(&part.path)?;
-            file.seek(SeekFrom::Start(part.offset))?;
-            let mut remaining = part.size;
-            let mut hash = PackedHash::new(part);
-            while remaining > 0 {
-                let count = remaining.min((buf.len() - used) as u64) as usize;
-                file.read_exact(&mut buf[used..used + count])?;
-                hash.update(&buf[used..used + count]);
-                used += count;
-                if used == buf.len() {
-                    sink(buf);
-                    used = 0;
-                }
-                remaining -= count as u64;
-            }
-            hash.finish(part)?;
-        }
-        if used != 0 {
-            sink(&mut buf[..used]);
-        }
-        Ok(())
+    }
+}
+
+impl PackedReader<'_> {
+    pub fn decrypt(&mut self, alignment: usize, transform: impl FnMut(&mut [u8]) + 'static) {
+        self.alignment = alignment;
+        self.transform = Some(Box::new(transform));
     }
 
-    pub fn read_packed(&self) -> Result<Vec<u8>, String> {
-        let size = self
-            .segments
-            .iter()
-            .try_fold(0usize, |total, part| {
-                total.checked_add(usize::try_from(part.size).ok()?)
-            })
-            .ok_or("Tamaño comprimido fuera de rango")?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|err| err.to_string())?;
-        data.resize(size, 0);
-        let mut tail = data.as_mut_slice();
-        for part in &self.segments {
-            let (chunk, rest) = tail.split_at_mut(part.size as usize);
-            tail = rest;
-            if !chunk.is_empty() {
-                let mut file = File::open(&part.path).map_err(|err| err.to_string())?;
-                file.seek(SeekFrom::Start(part.offset))
-                    .map_err(|err| err.to_string())?;
-                file.read_exact(chunk).map_err(|err| err.to_string())?;
-                let mut hash = PackedHash::new(part);
-                hash.update(chunk);
-                hash.finish(part).map_err(|err| err.to_string())?;
+    pub fn cbc(&mut self, mut iv: [u8; 16], decrypt: impl Fn(&[u8; 16], &mut [u8]) + 'static) {
+        self.decrypt(16, move |chunk| {
+            let next = chunk[chunk.len() - 16..].try_into().unwrap();
+            decrypt(&iv, chunk);
+            iv = next;
+        });
+    }
+}
+
+impl Read for PackedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut used = 0;
+        while used < buf.len() {
+            let Some(part) = self.parts.first() else {
+                break;
+            };
+            if self.current.is_none() {
+                let mut file = File::open(&part.path)?;
+                file.seek(SeekFrom::Start(part.offset))?;
+                self.current = Some((file, part.size, PackedHash::new(part)));
+            }
+            let (file, left, hash) = self.current.as_mut().unwrap();
+            let count = (*left).min((buf.len() - used) as u64) as usize;
+            file.read_exact(&mut buf[used..used + count])?;
+            hash.update(&buf[used..used + count]);
+            used += count;
+            *left -= count as u64;
+            if *left == 0 {
+                self.current.take().unwrap().2.finish(part)?;
+                self.parts = &self.parts[1..];
             }
         }
-        Ok(data)
+        if used % self.alignment != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Bloque cifrado incompleto",
+            ));
+        }
+        if used != 0 {
+            if let Some(transform) = &mut self.transform {
+                transform(&mut buf[..used]);
+            }
+        }
+        Ok(used)
     }
 }
 
@@ -414,4 +424,37 @@ fn next_name(path: &Path, numbered: bool) -> Option<PathBuf> {
         next_ext
     };
     Some(path.with_extension(next_ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbc_preserves_chaining_across_parts_and_reads() {
+        let path = std::env::temp_dir().join(format!("unrar-cbc-{}.bin", std::process::id()));
+        let mut data: Vec<u8> = (0..64).collect();
+        std::fs::write(&path, &data).unwrap();
+        let part = |offset, size| Segment {
+            path: Arc::from(path.as_path()),
+            offset,
+            size,
+            crc: None,
+            digest: None,
+        };
+        let entry = Entry {
+            header: (),
+            segments: vec![part(0, 9), part(9, 55)],
+        };
+        let mut reader = entry.reader();
+        let aes = crate::aes::Aes256::new(&[1; 32]);
+        aes.decrypt_cbc(&[2; 16], &mut data);
+        reader.cbc([2; 16], move |iv, bytes| aes.decrypt_cbc(iv, bytes));
+        let mut actual = [0; 64];
+        for chunk in actual.chunks_mut(32) {
+            reader.read_exact(chunk).unwrap();
+        }
+        assert_eq!(data, actual);
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -57,7 +57,7 @@ const SHORT_XOR2: [u32; 15] = [
 pub struct Unpacker15 {
     window: Vec<u8>,
     win_mask: usize,
-    win_size: usize,
+    pub(crate) win_size: usize,
     unp_ptr: usize,
     wr_ptr: usize,
     prev_ptr: usize,
@@ -239,7 +239,8 @@ impl Unpacker15 {
     }
 
     fn get_flags_buf(&mut self, inp: &mut BitInput) {
-        let flags_place = Self::decode_num(inp, inp.getbits(), STARTHF2, &DEC_HF2, &POS_HF2) as usize;
+        let flags_place =
+            Self::decode_num(inp, inp.getbits(), STARTHF2, &DEC_HF2, &POS_HF2) as usize;
         if flags_place >= self.ch_set_c.len() {
             return;
         }
@@ -545,7 +546,7 @@ impl Unpacker15 {
 
     pub fn unpack_entry(
         &mut self,
-        packed: &[u8],
+        mut inp: &mut BitInput<'_>,
         unpacked_size: u64,
         solid: bool,
         mut out: impl FnMut(&[u8]),
@@ -563,7 +564,6 @@ impl Unpacker15 {
             return Ok(());
         }
 
-        let mut inp = BitInput::new(packed);
         if self.dest_unp_size >= 0 {
             self.get_flags_buf(&mut inp);
             self.flags_cnt = 8;
@@ -574,7 +574,7 @@ impl Unpacker15 {
             self.first_win_done |= self.prev_ptr > self.unp_ptr;
             self.prev_ptr = self.unp_ptr;
 
-            if inp.in_addr > inp.buf.len() {
+            if inp.in_addr > inp.end() {
                 break;
             }
             if ((self.wr_ptr.wrapping_sub(self.unp_ptr)) & self.win_mask) < 270
@@ -646,16 +646,19 @@ mod tests {
     fn unpack15_empty_and_huff_literals() {
         let mut u = Unpacker15::new(0x10000);
         let mut out = Vec::new();
-        u.unpack_entry(&[], 0, false, |c| out.extend_from_slice(c))
-            .unwrap();
+        u.unpack_entry(&mut BitInput::new(&[]), 0, false, |c| {
+            out.extend_from_slice(c)
+        })
+        .unwrap();
         assert!(out.is_empty());
 
         // 5 bits: 0b00001 (0x0800) -> FlagsPlace = 1 -> ChSetC[1] = 0xff00 -> FlagBuf = 0xff
         // Luego 8 símbolos HuffDecode con bits en 0 -> BytePlace = 0..
         let packed = [0x08u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        u.unpack_entry(&packed, 4, false, |c| out.extend_from_slice(c))
-            .unwrap();
+        u.unpack_entry(&mut BitInput::new(&packed), 4, false, |c| {
+            out.extend_from_slice(c)
+        })
+        .unwrap();
         assert_eq!(out, vec![0, 0, 0, 0]);
     }
 }
-

@@ -64,28 +64,23 @@ fn convert_crc_to_mac(crc: u32, hash_key: &[u8; 32]) -> u32 {
     out
 }
 
-fn copy_aes_stored<T>(
-    entry: &Entry<T>,
+fn copy_stored(
+    reader: &mut dyn Read,
     buf: &mut [u8],
-    mut iv: [u8; 16],
     mut remaining: u64,
-    decrypt: impl Fn(&[u8; 16], &mut [u8]),
     mut sink: impl FnMut(&[u8]),
 ) -> Result<(), String> {
-    // El llamador valida la longitud cifrada. Cada fragmento conserva
-    // el último bloque cifrado para encadenar el siguiente.
-    entry
-        .copy_packed(buf, |chunk| {
-            let next_iv = chunk[chunk.len() - 16..].try_into().unwrap();
-            decrypt(&iv, chunk);
-            iv = next_iv;
-            let count = remaining.min(chunk.len() as u64) as usize;
-            sink(&chunk[..count]);
-            remaining -= count as u64;
-        })
-        .map_err(|err| err.to_string())?;
+    loop {
+        let n = reader.read(buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let count = remaining.min(n as u64) as usize;
+        sink(&buf[..count]);
+        remaining -= count as u64;
+    }
     if remaining != 0 {
-        return Err("Datos AES truncados".to_string());
+        return Err("Datos almacenados truncados".into());
     }
     Ok(())
 }
@@ -110,6 +105,7 @@ fn process_rar5_entry(
         out_cb(chunk);
     };
 
+    let mut reader = entry.reader();
     let mut hash_key_for_mac: Option<[u8; 32]> = None;
 
     if entry.is_encrypted {
@@ -137,49 +133,29 @@ fn process_rar5_entry(
             return Err("Tamaño cifrado RAR5 inválido".to_string());
         }
         let aes = Aes256::new(&key);
-        if entry.method == 0 {
-            copy_aes_stored(
-                entry,
-                stream_buf,
-                crypt.iv,
-                entry.unpacked_size,
-                |iv, chunk| aes.decrypt_cbc(iv, chunk),
-                &mut sink,
-            )?;
-        } else {
-            let mut data = entry.read_packed()?;
-            aes.decrypt_cbc(&crypt.iv, &mut data);
-            if unpacker.is_none() {
-                *unpacker = Some(Unpacker50::new(entry.dict_size));
-            }
-            let u = unpacker.as_mut().unwrap();
-            u.unpack_entry(
-                &data,
-                entry.unpacked_size,
-                entry.is_solid,
-                entry.extra_dist,
-                &mut sink,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    } else if entry.method == 0 {
-        entry
-            .copy_packed(stream_buf, |chunk| sink(chunk))
-            .map_err(|e| e.to_string())?;
+        reader.cbc(crypt.iv, move |iv, data| aes.decrypt_cbc(iv, data));
+    }
+    if entry.method == 0 {
+        copy_stored(&mut reader, stream_buf, entry.unpacked_size, &mut sink)?;
     } else {
-        let packed = entry.read_packed()?;
-        if unpacker.is_none() {
-            *unpacker = Some(Unpacker50::new(entry.dict_size));
+        if !entry.is_solid
+            && unpacker
+                .as_ref()
+                .is_some_and(|u| u.win_size < entry.dict_size)
+        {
+            *unpacker = None;
         }
-        let u = unpacker.as_mut().unwrap();
-        u.unpack_entry(
-            &packed,
+        let decoder = unpacker.get_or_insert_with(|| Unpacker50::new(entry.dict_size));
+        let mut input = bit_input::BitInput::stream(&mut reader);
+        let result = decoder.unpack_entry(
+            &mut input,
             entry.unpacked_size,
             entry.is_solid,
             entry.extra_dist,
             &mut sink,
-        )
-        .map_err(|e| e.to_string())?;
+        );
+        input.finish()?;
+        result?;
     }
 
     let mut final_crc = crc ^ 0xFFFF_FFFF;
@@ -257,95 +233,61 @@ fn process_old_entry(
         out_cb(chunk);
     };
 
-    let plain: Option<Vec<u8>> = if entry.is_encrypted {
-        let Some(pwd) = password else {
-            return Err("archivo cifrado: pase -p<contraseña>".to_string());
-        };
-        let aes = if entry.unp_ver >= 29 {
-            let salt = entry.salt.ok_or("Falta salt de archivo RAR3/4")?;
-            if entry.packed_size % 16 != 0 {
-                return Err("Tamaño cifrado RAR3/4 inválido".to_string());
-            }
-            let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
-            let cipher = Aes128::new(&key);
-            if entry.method == 0 {
-                copy_aes_stored(
-                    entry,
-                    stream_buf,
-                    iv,
-                    entry.unpacked_size,
-                    |iv, chunk| cipher.decrypt_cbc(iv, chunk),
-                    &mut sink,
-                )?;
-                return Ok((written, !crc));
-            }
-            Some((cipher, iv))
-        } else {
-            None
-        };
-        let mut data = entry.read_packed()?;
+    let mut reader = entry.reader();
+    if entry.is_encrypted {
+        let pwd = password.ok_or("Archivo cifrado: pase -p<contraseña>")?;
         match entry.unp_ver {
-            10 | 13 => crypt_old::rar13_decrypt(&mut data, pwd),
-            15 => crypt_old::rar15_decrypt(&mut data, pwd),
-            20 | 26 => crypt_old::rar20_decrypt(&mut data, pwd)?,
-            29..=u8::MAX => {
-                let (cipher, iv) = aes.unwrap();
-                cipher.decrypt_cbc(&iv, &mut data);
+            10 | 13 => reader.decrypt(1, crypt_old::rar13_decrypt(pwd)),
+            15 => reader.decrypt(1, crypt_old::rar15_decrypt(pwd)),
+            20 | 26 => reader.decrypt(16, crypt_old::rar20_decrypt(pwd)),
+            29 => {
+                let salt = entry.salt.ok_or("Falta salt de archivo RAR3/4")?;
+                let (key, iv) = crypt_old::rar3_derive_key_iv(pwd, &salt);
+                let aes = Aes128::new(&key);
+                reader.cbc(iv, move |iv, data| aes.decrypt_cbc(iv, data));
             }
-            version => return Err(format!("cifrado RAR v{version} aún no soportado")),
+            version => return Err(format!("Cifrado RAR v{version} desconocido")),
         }
-        Some(data)
-    } else {
-        None
-    };
+    }
 
     if entry.method == 0 {
-        if let Some(data) = &plain {
-            let n = (entry.unpacked_size as usize).min(data.len());
-            sink(&data[..n]);
-        } else {
-            entry
-                .copy_packed(stream_buf, |chunk| sink(chunk))
-                .map_err(|e| e.to_string())?;
-        }
-    } else if entry.unp_ver == 29 {
-        let packed = match plain {
-            Some(data) => data,
-            None => entry.read_packed()?,
-        };
-        if unpacker30.is_none() {
-            *unpacker30 = Some(Unpacker30::new(entry.win_size));
-        }
-        let u = unpacker30.as_mut().unwrap();
-        u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
-            .map_err(|e| e.to_string())?;
-    } else if entry.unp_ver == 20 || entry.unp_ver == 26 {
-        let packed = match plain {
-            Some(data) => data,
-            None => entry.read_packed()?,
-        };
-        if unpacker20.is_none() {
-            *unpacker20 = Some(Unpacker20::new(entry.win_size));
-        }
-        let u = unpacker20.as_mut().unwrap();
-        u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
-            .map_err(|e| e.to_string())?;
-    } else if matches!(entry.unp_ver, 10 | 13 | 15) {
-        let packed = match plain {
-            Some(data) => data,
-            None => entry.read_packed()?,
-        };
-        if unpacker15.is_none() {
-            *unpacker15 = Some(Unpacker15::new(entry.win_size));
-        }
-        let u = unpacker15.as_mut().unwrap();
-        u.unpack_entry(&packed, entry.unpacked_size, entry.is_solid, &mut sink)
-            .map_err(|e| e.to_string())?;
+        copy_stored(&mut reader, stream_buf, entry.unpacked_size, &mut sink)?;
     } else {
-        return Err(format!(
-            "compresión RAR v{} método m{} aún pendiente",
-            entry.unp_ver, entry.method
-        ));
+        let mut input = bit_input::BitInput::stream(&mut reader);
+        if !entry.is_solid {
+            if unpacker15
+                .as_ref()
+                .is_some_and(|u| u.win_size < entry.win_size)
+            {
+                *unpacker15 = None;
+            }
+            if unpacker20
+                .as_ref()
+                .is_some_and(|u| u.win_size < entry.win_size)
+            {
+                *unpacker20 = None;
+            }
+            if unpacker30
+                .as_ref()
+                .is_some_and(|u| u.win_size < entry.win_size)
+            {
+                *unpacker30 = None;
+            }
+        }
+        let result = match entry.unp_ver {
+            10 | 13 | 15 => unpacker15
+                .get_or_insert_with(|| Unpacker15::new(entry.win_size))
+                .unpack_entry(&mut input, entry.unpacked_size, entry.is_solid, &mut sink),
+            20 | 26 => unpacker20
+                .get_or_insert_with(|| Unpacker20::new(entry.win_size))
+                .unpack_entry(&mut input, entry.unpacked_size, entry.is_solid, &mut sink),
+            29 => unpacker30
+                .get_or_insert_with(|| Unpacker30::new(entry.win_size))
+                .unpack_entry(&mut input, entry.unpacked_size, entry.is_solid, &mut sink),
+            version => return Err(format!("Compresión RAR v{version} desconocida")),
+        };
+        input.finish()?;
+        result?;
     }
 
     Ok((
@@ -372,7 +314,8 @@ fn detect_format(file: &mut File) -> Result<u8, String> {
 }
 
 fn print_usage() {
-    eprintln!("unrar-rs 0.5.0 — Port progresivo a Rust puro de UnRAR 7.2.4");
+    eprintln!("unrar-rs {} — UnRAR 7.2.4", env!("CARGO_PKG_VERSION"));
+    eprintln!("  lb lista nombres, v lista detalles, -mtN usa de 1 a 16 hilos en t, -- termina las opciones");
     eprintln!("Uso:");
     eprintln!("  unrar-rs l <archivo.rar>                     Listar contenido (RAR 1.5-7.x)");
     eprintln!(
@@ -382,7 +325,7 @@ fn print_usage() {
     eprintln!("  unrar-rs e [-p<pass>] <archivo.rar> [dir/]   Extraer sin rutas");
     eprintln!("  unrar-rs p [-p<pass>] <archivo.rar>          Volcar archivos a stdout");
     eprintln!(
-        "  unrar-rs bench [MB]                          Benchmark CRC32 y BLAKE2sp (1 vs 4 hilos)"
+        "  unrar-rs bench [MB]                          Benchmark CRC32, BLAKE2sp y AES-256-CBC"
     );
 }
 
@@ -413,6 +356,15 @@ fn run_bench(mb: usize) {
     let b2p_mbs = (size as f64 / (1024.0 * 1024.0)) / t2.elapsed().as_secs_f64();
     assert_eq!(h, hp, "BLAKE2sp paralelo no coincide con serial");
 
+    let aes = Aes256::new(&[0; 32]);
+    let start = Instant::now();
+    aes.decrypt_cbc(&[0; 16], &mut data);
+    std::hint::black_box(&data);
+    println!(
+        "AES-256-CBC ({mb} MiB, {}): {:.1} MiB/s",
+        env::consts::ARCH,
+        mb as f64 / start.elapsed().as_secs_f64()
+    );
     println!("CRC32 ({mb} MB):          {crc_ms:7.2} ms  ({crc_mbs:6.1} MB/s)  hash={c:#010x}");
     println!(
         "BLAKE2sp 1T ({mb} MB):    {b2_ms:7.2} ms  ({b2_mbs:6.1} MB/s)  hash={:02x}{:02x}{:02x}{:02x}...",
@@ -424,6 +376,39 @@ fn run_bench(mb: usize) {
     );
 }
 
+// Los resultados se publican en orden de archivo. Cada hilo mantiene su
+// propio diccionario y búfer. Los grupos sólidos se asignan a un solo hilo.
+fn verify_entries<T: Sync, S: Default, R: Send>(
+    entries: &[T],
+    threads: usize,
+    verify: impl Fn(&T, &mut S, &mut [u8]) -> R + Sync,
+) -> Vec<R> {
+    let workers = threads.min(entries.len()).max(1);
+    let run = |worker| {
+        let mut state = S::default();
+        let mut buf = vec![0; STREAM_BUF_SIZE];
+        entries
+            .iter()
+            .skip(worker)
+            .step_by(workers)
+            .map(|e| verify(e, &mut state, &mut buf))
+            .collect::<Vec<_>>()
+    };
+    if workers == 1 {
+        return run(0);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers).map(|i| scope.spawn(move || run(i))).collect();
+        let mut results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().into_iter())
+            .collect();
+        (0..entries.len())
+            .map(|i| results[i % workers].next().unwrap())
+            .collect()
+    })
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.len() < 2 {
@@ -431,20 +416,48 @@ fn main() {
         std::process::exit(1);
     }
 
-    let cmd = raw_args[1].as_str();
+    let command = raw_args[1].to_ascii_lowercase();
+    let cmd = command.as_str();
+    if matches!(cmd, "-?" | "--help" | "-h") {
+        print_usage();
+        return;
+    }
+    if cmd == "--version" {
+        println!("unrar-rs {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if cmd == "bench" {
         let mb = raw_args
             .get(2)
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(256);
+        if !(1..=1024).contains(&mb) {
+            eprintln!("Use entre 1 y 1024 MiB");
+            std::process::exit(1);
+        }
         run_bench(mb);
         return;
     }
 
     let mut password: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
+    let mut threads = 1usize;
+    let mut options = true;
     for a in &raw_args[2..] {
-        if let Some(p) = a.strip_prefix("-p") {
+        if !options {
+            positional.push(a.clone());
+        } else if a == "--" {
+            options = false;
+        } else if let Some(n) = a.strip_prefix("-mt") {
+            threads = n
+                .parse()
+                .ok()
+                .filter(|v| (1..=16).contains(v))
+                .unwrap_or_else(|| {
+                    eprintln!("Use -mt1 a -mt16");
+                    std::process::exit(1)
+                });
+        } else if let Some(p) = a.strip_prefix("-p") {
             password = Some(p.to_string());
         } else {
             positional.push(a.clone());
@@ -475,7 +488,11 @@ fn main() {
         }
     };
 
-    let mut stream_buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut stream_buf = if cmd == "t" {
+        Vec::new()
+    } else {
+        vec![0u8; STREAM_BUF_SIZE]
+    };
 
     if fmt == 4 {
         let archive = match volumes::read_old(Path::new(archive_path), file, pwd_ref) {
@@ -486,7 +503,12 @@ fn main() {
             }
         };
         match cmd {
-            "l" => {
+            "lb" => {
+                for e in &archive {
+                    println!("{}", e.name);
+                }
+            }
+            "l" | "v" => {
                 println!(
                     "{:<10} {:<10} {:<9} {:<10} Nombre",
                     "Tamaño", "Comprim.", "Método", "CRC32"
@@ -501,23 +523,21 @@ fn main() {
                 }
             }
             "t" => {
-                let mut unpacker15 = None;
-                let mut unpacker20 = None;
-                let mut unpacker30 = None;
+                if archive.iter().any(|e| e.is_solid) {
+                    threads = 1;
+                }
+                let results = verify_entries(&archive, threads, |e, (u15, u20, u30), buf| {
+                    if e.is_dir {
+                        return Ok((0, 0));
+                    }
+                    process_old_entry(e, pwd_ref, u15, u20, u30, buf, |_| {})
+                });
                 let mut failed = 0usize;
-                for e in &archive {
+                for (e, result) in archive.iter().zip(results) {
                     if e.is_dir {
                         continue;
                     }
-                    match process_old_entry(
-                        e,
-                        pwd_ref,
-                        &mut unpacker15,
-                        &mut unpacker20,
-                        &mut unpacker30,
-                        &mut stream_buf,
-                        |_| {},
-                    ) {
+                    match result {
                         Ok((written, actual_crc)) => {
                             if actual_crc == e.crc32 && written == e.unpacked_size {
                                 println!("OK      {}", e.name);
@@ -681,7 +701,12 @@ fn main() {
     };
 
     match cmd {
-        "l" => {
+        "lb" => {
+            for e in &archive {
+                println!("{}", e.name);
+            }
+        }
+        "l" | "v" => {
             println!(
                 "{:<10} {:<10} {:<8} {:<10} Nombre",
                 "Tamaño", "Comprim.", "Método", "CRC32"
@@ -700,10 +725,18 @@ fn main() {
             }
         }
         "t" => {
-            let mut unpacker = None;
+            if archive.iter().any(|e| e.is_solid || e.copy_of.is_some()) {
+                threads = 1;
+            }
+            let results = verify_entries(&archive, threads, |e, decoder, buf| {
+                if e.is_dir || e.copy_of.is_some() {
+                    return Ok((0, 0, None));
+                }
+                process_rar5_entry(e, pwd_ref, decoder, buf, |_| {})
+            });
             let mut failed = 0usize;
             let mut verified = std::collections::HashMap::new();
-            for e in &archive {
+            for (e, result) in archive.iter().zip(results) {
                 if e.is_dir {
                     continue;
                 }
@@ -716,7 +749,7 @@ fn main() {
                     }
                     continue;
                 }
-                match process_rar5_entry(e, pwd_ref, &mut unpacker, &mut stream_buf, |_| {}) {
+                match result {
                     Ok((written, actual_crc, actual_blake)) => {
                         let crc_ok = e.crc32.map(|c| c == actual_crc).unwrap_or(true);
                         let blake_ok = match (e.blake2sp, actual_blake) {

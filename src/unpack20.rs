@@ -54,7 +54,7 @@ struct AudioVars {
 pub struct Unpacker20 {
     window: Vec<u8>,
     win_mask: usize,
-    win_size: usize,
+    pub(crate) win_size: usize,
     unp_ptr: usize,
     wr_ptr: usize,
     prev_ptr: usize,
@@ -241,7 +241,7 @@ impl Unpacker20 {
         let mut table = [0u8; MC20 * 4];
         let mut i = 0usize;
         while i < table_size {
-            if inp.in_addr > inp.buf.len() {
+            if inp.in_addr > inp.end() {
                 return Err("Tabla Huffman RAR2 truncada");
             }
             let number = decode_number(inp, &self.bd);
@@ -292,7 +292,7 @@ impl Unpacker20 {
 
     pub fn unpack_entry(
         &mut self,
-        packed: &[u8],
+        mut inp: &mut BitInput<'_>,
         unpacked_size: u64,
         solid: bool,
         mut out: impl FnMut(&[u8]),
@@ -319,7 +319,6 @@ impl Unpacker20 {
             return Ok(());
         }
 
-        let mut inp = BitInput::new(packed);
         if !solid || !self.tables_read {
             self.read_tables20(&mut inp)?;
         }
@@ -334,7 +333,7 @@ impl Unpacker20 {
             {
                 self.flush_window(&mut out);
             }
-            if inp.in_addr > inp.buf.len() {
+            if inp.in_addr > inp.end() {
                 break;
             }
 
@@ -441,8 +440,10 @@ mod tests {
     fn unpack20_empty_entry_returns_ok() {
         let mut u = Unpacker20::new(0x10000);
         let mut out = Vec::new();
-        u.unpack_entry(&[], 0, false, |c| out.extend_from_slice(c))
-            .unwrap();
+        u.unpack_entry(&mut BitInput::new(&[]), 0, false, |c| {
+            out.extend_from_slice(c)
+        })
+        .unwrap();
         assert!(out.is_empty());
     }
 
@@ -458,4 +459,3 @@ mod tests {
         assert_eq!(u.aud_v[0].byte_count, 2);
     }
 }
-

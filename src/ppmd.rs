@@ -102,7 +102,7 @@ impl Default for RangeCoder {
 #[inline]
 fn get_char(inp: &mut BitInput<'_>) -> u8 {
     let ch = inp.byte_at(inp.in_addr);
-    inp.in_addr += 1;
+    inp.addbits(8);
     ch
 }
 
@@ -139,7 +139,9 @@ impl RangeCoder {
 
     #[inline]
     fn decode(&mut self) {
-        self.low = self.low.wrapping_add(self.range.wrapping_mul(self.low_count));
+        self.low = self
+            .low
+            .wrapping_add(self.range.wrapping_mul(self.low_count));
         self.range = self
             .range
             .wrapping_mul(self.high_count.wrapping_sub(self.low_count));
@@ -506,6 +508,7 @@ pub struct ModelPpm {
     max_order: i32,
     run_length: i32,
     init_rl: i32,
+    unmasked: [u32; 256],
     char_mask: [u8; 256],
     ns2indx: [u8; 256],
     ns2bs_indx: [u8; 256],
@@ -532,6 +535,7 @@ impl Default for ModelPpm {
             max_order: 0,
             run_length: 0,
             init_rl: 0,
+            unmasked: [0; 256],
             char_mask: [0; 256],
             ns2indx: [0; 256],
             ns2bs_indx: [0; 256],
@@ -1061,9 +1065,9 @@ impl ModelPpm {
             }
             self.coder.low_count = 0;
             self.coder.high_count = bs as u32;
-            self.bin_summ[idx1][idx2 & 63] = bs
-                .wrapping_add(INTERVAL)
-                .wrapping_sub(get_mean(bs, PERIOD_BITS, 2));
+            self.bin_summ[idx1][idx2 & 63] =
+                bs.wrapping_add(INTERVAL)
+                    .wrapping_sub(get_mean(bs, PERIOD_BITS, 2));
             self.prev_success = 1;
             self.run_length += 1;
         } else {
@@ -1175,7 +1179,7 @@ impl ModelPpm {
     fn decode_symbol2(&mut self, ctx: u32) -> bool {
         let num_stats = self.ctx_num_stats(ctx) as i32;
         let diff = num_stats - self.num_masked;
-        if diff <= 0 {
+        if diff <= 0 || num_stats > 256 || diff > num_stats {
             return false;
         }
         let see_idx = if num_stats != 256 {
@@ -1193,21 +1197,29 @@ impl ModelPpm {
             None
         };
 
-        let mut ps = [0u32; 256];
+        // Reutilizar los índices de estados sin inicializar 1 KiB por símbolo.
+        let start = self.ctx_stats(ctx);
         let mut ps_len = 0usize;
-        let mut p = self.ctx_stats(ctx);
         let mut hi_cnt = 0u32;
-        for _ in 0..diff {
-            while self.char_mask[self.r_state(p).symbol as usize] == self.esc_count {
-                p += 6;
+        let Some(states) = self
+            .sa
+            .heap
+            .get(start as usize..start as usize + num_stats as usize * 6)
+        else {
+            return false;
+        };
+        for (i, state) in states.chunks_exact(6).enumerate() {
+            if self.char_mask[state[0] as usize] != self.esc_count {
+                hi_cnt += state[1] as u32;
+                self.unmasked[ps_len] = start + (i * 6) as u32;
+                ps_len += 1;
+                if ps_len == diff as usize {
+                    break;
+                }
             }
-            hi_cnt += self.r_state(p).freq as u32;
-            if ps_len >= 256 {
-                return false;
-            }
-            ps[ps_len] = p;
-            ps_len += 1;
-            p += 6;
+        }
+        if ps_len != diff as usize {
+            return false;
         }
         self.coder.scale += hi_cnt;
         let count = self.coder.get_current_count();
@@ -1217,7 +1229,7 @@ impl ModelPpm {
         if count < hi_cnt {
             let mut acc = 0u32;
             let mut chosen = 0u32;
-            for &slot in &ps[..ps_len] {
+            for &slot in &self.unmasked[..ps_len] {
                 let f = self.r_state(slot).freq as u32;
                 acc += f;
                 if acc > count {
@@ -1234,7 +1246,7 @@ impl ModelPpm {
         } else {
             self.coder.low_count = hi_cnt;
             self.coder.high_count = self.coder.scale;
-            for &slot in &ps[..ps_len] {
+            for &slot in &self.unmasked[..ps_len] {
                 let sym = self.r_state(slot).symbol;
                 self.char_mask[sym as usize] = self.esc_count;
             }
@@ -1280,6 +1292,9 @@ impl ModelPpm {
     }
 
     pub fn decode_char(&mut self, inp: &mut BitInput<'_>) -> Option<u8> {
+        if inp.in_addr > inp.end() {
+            return None;
+        }
         if !self.sa.valid_ptr(self.min_ctx) {
             return None;
         }

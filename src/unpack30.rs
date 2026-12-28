@@ -77,7 +77,7 @@ fn build_dist_tables() -> ([usize; DC30], [usize; DC30]) {
 fn read_filter_bits(inp: &mut BitInput<'_>, count: usize) -> Result<u32, &'static str> {
     let value = inp.getbits() >> (16 - count);
     inp.addbits(count);
-    if inp.in_addr > inp.buf.len() || (inp.in_addr == inp.buf.len() && inp.in_bit != 0) {
+    if inp.in_addr > inp.end() || (inp.in_addr == inp.end() && inp.in_bit != 0) {
         return Err("Código de filtro RAR3 truncado");
     }
     Ok(value)
@@ -357,7 +357,7 @@ struct BlockTables30 {
 pub struct Unpacker30 {
     window: Vec<u8>,
     win_mask: usize,
-    win_size: usize,
+    pub(crate) win_size: usize,
     unp_ptr: usize,
     wr_ptr: usize,
     prev_ptr: usize,
@@ -443,6 +443,19 @@ impl Unpacker30 {
                     self.unp_ptr = (self.unp_ptr + 1) & self.win_mask;
                     length -= 1;
                 }
+                return;
+            }
+        }
+        if self.unp_ptr + length <= self.win_size && src_ptr + length <= self.win_size {
+            if distance == 1 {
+                let value = self.window[src_ptr];
+                self.window[self.unp_ptr..self.unp_ptr + length].fill(value);
+                self.unp_ptr = (self.unp_ptr + length) & self.win_mask;
+                return;
+            } else if distance >= length {
+                self.window
+                    .copy_within(src_ptr..src_ptr + length, self.unp_ptr);
+                self.unp_ptr = (self.unp_ptr + length) & self.win_mask;
                 return;
             }
         }
@@ -659,7 +672,7 @@ impl Unpacker30 {
 
     fn read_tables30(&mut self, inp: &mut BitInput<'_>) -> Result<(), &'static str> {
         inp.align_to_byte();
-        if inp.in_addr >= inp.buf.len() {
+        if inp.in_addr >= inp.end() {
             return Err("EOF inesperado leyendo tablas Huffman RAR3");
         }
         let bit_field = inp.getbits();
@@ -708,7 +721,7 @@ impl Unpacker30 {
         let mut table = [0u8; HUFF_TABLE_SIZE30];
         let mut i = 0usize;
         while i < HUFF_TABLE_SIZE30 {
-            if inp.in_addr > inp.buf.len() {
+            if inp.in_addr > inp.end() {
                 return Err("Tabla Huffman RAR3 truncada");
             }
             let number = decode_number(inp, &self.tables.bd);
@@ -770,7 +783,7 @@ impl Unpacker30 {
 
     pub fn unpack_entry(
         &mut self,
-        packed: &[u8],
+        mut inp: &mut BitInput<'_>,
         unpacked_size: u64,
         solid: bool,
         mut out: impl FnMut(&[u8]),
@@ -807,7 +820,6 @@ impl Unpacker30 {
             return Ok(());
         }
 
-        let mut inp = BitInput::new(packed);
         if !solid || !self.tables_read {
             self.read_tables30(&mut inp)?;
         }
@@ -888,7 +900,7 @@ impl Unpacker30 {
                 self.unp_ptr = (self.unp_ptr + 1) & self.win_mask;
                 continue;
             }
-            if inp.in_addr > inp.buf.len() {
+            if inp.in_addr > inp.end() {
                 break;
             }
 

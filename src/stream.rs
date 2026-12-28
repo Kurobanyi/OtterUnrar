@@ -93,13 +93,15 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
     let mut next_volume = false;
     let mut header_key: Option<[u8; 32]> = None;
 
-    while pos + 7 <= file_len {
+    if file_len < 15 { return Err("Cabecera RAR5 truncada".into()); }
+    while pos < file_len {
+        if file_len - pos < 7 { return Err("Cabecera RAR5 truncada".into()); }
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
 
         let (head_crc, vint_len, header_buf, head_end) = if let Some(ref hkey) = header_key {
             // Cabecera cifrada: 16 bytes IV + bloques AES-256-CBC de 16 bytes
             if pos + 32 > file_len {
-                break;
+                return Err("Cabecera cifrada RAR5 truncada".into());
             }
             let mut iv = [0u8; 16];
             file.read_exact(&mut iv).map_err(|e| e.to_string())?;
@@ -112,6 +114,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
             let mut p = 4usize;
             let head_size = read_vint(&first_blk, &mut p)
                 .ok_or_else(|| "Cabecera cifrada RAR5 inválida o contraseña incorrecta".to_string())?;
+            if head_size > 0x1fffff { return Err("Cabecera RAR5 demasiado grande".into()); }
             let vint_len = p - 4;
             let total_plain = p + head_size as usize;
             let aligned_total = (total_plain + 15) & !15;
@@ -145,6 +148,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
             let mut p = 4usize;
             let head_size = read_vint(&prefix[..n], &mut p)
                 .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?;
+            if head_size > 0x1fffff { return Err("Cabecera RAR5 demasiado grande".into()); }
             let vint_len = p - 4;
             let head_body_start = pos + p as u64;
             let head_end = head_body_start
@@ -306,7 +310,7 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
                 let name_len = read_vint(&header_buf, &mut hpos)
                     .ok_or_else(|| ParseError::Truncated { offset: pos as usize }.to_string())?
                     as usize;
-                if hpos + name_len > header_buf.len() {
+                if name_len > header_buf.len().saturating_sub(hpos) {
                     return Err(ParseError::Truncated { offset: hpos }.to_string());
                 }
                 let name = String::from_utf8_lossy(&header_buf[hpos..hpos + name_len]).into_owned();
@@ -314,6 +318,9 @@ pub fn parse_rar5_file(file: &mut File, password: Option<&str>) -> Result<Stream
 
                 let (dict_size, entry_solid, method, algo_version, extra_dist) =
                     decode_dict_size(comp_info);
+                if method != 0 && dict_size > (1 << 30) {
+                    return Err("Diccionario RAR5 superior al límite de 1 GiB".into());
+                }
 
                 let mut is_encrypted = false;
                 let mut versioned = false;
@@ -480,6 +487,27 @@ mod tests {
         out.extend_from_slice(&c.to_le_bytes());
         out.extend_from_slice(&size_plus_inner);
         out
+    }
+
+    #[test]
+    fn invalid_headers_are_rejected() {
+        let path = std::env::temp_dir().join(format!("unrar-invalid-{}.rar", std::process::id()));
+        let mut extreme = vec![0; 4];
+        push_vint(&mut extreme, u64::MAX);
+        let mut corrupt = build_block(HEAD5_MAIN, 0, &[0]);
+        corrupt[0] ^= 1;
+        let mut name = vec![0; 5];
+        push_vint(&mut name, u64::MAX);
+        let mut dict = vec![0; 3];
+        push_vint(&mut dict, (31 << 10) | 128);
+        dict.extend_from_slice(&[0, 0]);
+        for body in [vec![], vec![0; 6], extreme, corrupt, build_block(HEAD5_FILE, 0, &name), build_block(HEAD5_FILE, 0, &dict)] {
+            let mut rar = RAR5_SIGNATURE.to_vec();
+            rar.extend(body);
+            std::fs::write(&path, rar).unwrap();
+            assert!(parse_rar5_file(&mut File::open(&path).unwrap(), None).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -72,8 +72,8 @@ impl Program {
             }
         }
         let mut code = Vec::new();
-        while input.in_addr < input.buf.len() {
-            let remaining = (input.buf.len() - input.in_addr) * 8 - input.in_bit;
+        while input.in_addr < input.end() {
+            let remaining = (input.end() - input.in_addr) * 8 - input.in_bit;
             if remaining < 8 && input.getbits() == 0 {
                 break;
             }

@@ -414,7 +414,17 @@ impl Command {
                     opts.auto_rename = lower == "-or";
                 }
                 "-ep" => opts.flat = true,
-                "-ol-" => opts.skip_links = true,
+                "-ol-" => {
+                    opts.skip_links = true;
+                    opts.symlinks = false;
+                }
+                "-ol" if cfg!(unix) => {
+                    opts.skip_links = false;
+                    opts.symlinks = true;
+                }
+                "-da" if matches!(cmd, "x" | "e") => opts.delete_archive = true,
+                "-ow" if cfg!(unix) && matches!(cmd, "x" | "e") => opts.restore_owner = true,
+                "-ai" => opts.ignore_mode = true,
                 "-mes" => opts.skip_encrypted = true,
                 "-kb" => opts.keep_broken = true,
                 v if v.starts_with("-limd") || v.starts_with("-limm") => {
@@ -468,7 +478,7 @@ impl Command {
                 "-p-" => password = None,
                 // El lector ya incluye subdirectorios y volúmenes, no lee rar.ini
                 // ni restaura atributos o comentarios y funciona sin preguntas.
-                "-r" | "-v" | "-y" | "-ai" | "-c-" | "-cfg-" | "-idp" | "-scu" | "-scul" => (),
+                "-r" | "-v" | "-y" | "-c-" | "-cfg-" | "-idp" | "-scu" | "-scul" => (),
                 v if v.starts_with("-mt") => {
                     threads = a[3..]
                         .parse()
@@ -503,6 +513,9 @@ impl Command {
             }
         }
         if let Some(name) = stdin {
+            if opts.delete_archive {
+                return Err("No se puede combinar -da con -si".into());
+            }
             if generate.is_some() {
                 return Err("No se puede combinar -si con -ag".into());
             }
@@ -601,6 +614,7 @@ pub struct Info<'a> {
     solid: bool,
     link: bool,
     reference: Option<(&'static str, &'a str)>,
+    service: bool,
 }
 
 pub trait FileInfo {
@@ -612,9 +626,13 @@ impl FileInfo for OldFileEntry {
         Info {
             item: Item {
                 name: &self.name,
-                size: self.unpacked_size,
+                size: Some(self.unpacked_size),
                 dir: self.is_dir,
                 starts_group: false,
+                is_link: self.is_link,
+                link_target: None,
+                unix_mode: self.unix_mode,
+                owner: Some(&self.owner),
                 versioned: self.versioned,
                 mtime: self.mtime,
             },
@@ -627,6 +645,7 @@ impl FileInfo for OldFileEntry {
             encrypted: self.is_encrypted,
             solid: self.is_solid,
             link: self.is_link,
+            service: self.service,
             reference: None,
         }
     }
@@ -637,9 +656,13 @@ impl FileInfo for StreamEntry {
         Info {
             item: Item {
                 name: &self.name,
-                size: self.unpacked_size,
+                size: self.output_size(),
                 dir: self.is_dir,
                 starts_group: self.starts_group(),
+                is_link: self.is_link,
+                link_target: self.link_target.as_deref(),
+                unix_mode: self.unix_mode,
+                owner: Some(&self.owner),
                 versioned: self.versioned,
                 mtime: self.mtime,
             },
@@ -652,6 +675,7 @@ impl FileInfo for StreamEntry {
             encrypted: self.is_encrypted,
             solid: self.is_solid,
             link: self.is_link,
+            service: self.service,
             reference: self
                 .copy_of
                 .as_deref()
@@ -674,7 +698,12 @@ pub fn prepare<T: FileInfo>(
             let info = e.info();
             (opts.skip_links && info.link) || (opts.skip_encrypted && info.encrypted)
         };
-        if !list && archive.iter().any(|e| e.info().solid) && archive.iter().any(skip) {
+        // Los enlaces RAR5 están en la cabecera y no aportan bytes al diccionario.
+        let skips_history = archive.iter().any(|e| {
+            let info = e.info();
+            skip(e) && info.method != 0 && info.item.link_target.is_none()
+        });
+        if !list && skips_history && archive.iter().any(|e| e.info().solid) {
             if !silent {
                 eprintln!("No se puede omitir una dependencia sólida");
             }
@@ -757,7 +786,9 @@ pub fn prepare<T: FileInfo>(
                 writeln!(writer, "{name}")?;
                 continue;
             }
-            let kind = if item.dir {
+            let kind = if info.service {
+                "SERVICE"
+            } else if item.dir {
                 "DIR"
             } else if let Some((kind, _)) = info.reference {
                 kind
@@ -774,19 +805,42 @@ pub fn prepare<T: FileInfo>(
                 .crc
                 .map(|c| format!("{c:08X}"))
                 .unwrap_or_else(|| "--------".into());
+            let size = item
+                .size
+                .map_or_else(|| "?".to_owned(), |size| size.to_string());
             if matches!(cmd, "lt" | "vt") {
                 writeln!(
                     writer,
                     "Name: {name}\nType: {kind}\nSize: {}\nPacked size: {}\nCRC32: {crc}",
-                    item.size, info.packed
+                    size, info.packed
                 )?;
                 writeln!(
                     writer,
                     "Compression: {method}\nDictionary: {}\nSolid: {}\nEncrypted: {}",
                     info.dictionary, info.solid, info.encrypted
                 )?;
-                if let Some((_, target)) = info.reference {
+                if let Some(target) = info
+                    .reference
+                    .map(|(_, target)| target)
+                    .or(item.link_target)
+                {
                     writeln!(writer, "Target: {target}")?;
+                }
+                if let Some(mode) = item.unix_mode {
+                    writeln!(writer, "Unix mode: {:04o}", mode & 0o7777)?;
+                }
+                if let Some(owner) = item.owner {
+                    for (label, name, id) in [
+                        ("Owner", owner.user.as_deref(), owner.uid),
+                        ("Group", owner.group.as_deref(), owner.gid),
+                    ] {
+                        match (name, id) {
+                            (Some(name), Some(id)) => writeln!(writer, "{label}: {name} ({id})")?,
+                            (Some(name), None) => writeln!(writer, "{label}: {name}")?,
+                            (None, Some(id)) => writeln!(writer, "{label}: {id}")?,
+                            (None, None) => {}
+                        }
+                    }
                 }
                 if let Some(time) = item.mtime {
                     writeln!(writer, "Mtime (Unix): {time}")?;
@@ -796,7 +850,7 @@ pub fn prepare<T: FileInfo>(
                 writeln!(
                     writer,
                     "{:<10} {:<10} {method:<14} {crc:<10} {name}",
-                    item.size, info.packed
+                    size, info.packed
                 )?;
             }
         }

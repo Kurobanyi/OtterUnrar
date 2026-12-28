@@ -67,6 +67,24 @@ fn masks_flat_and_overwrite_policy() {
 }
 
 #[test]
+fn skip_existing_publishes_only_new_files() {
+    let out = Temp::new();
+    let dest = out.0.join("extracción 新");
+    fs::create_dir(&dest).unwrap();
+    let original = dest.join("hola.txt");
+    fs::write(&original, b"original").unwrap();
+    let result = invoke(&["x", "-o-", STORE, dest.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(original).unwrap(), b"original");
+    let sub = dest.join("sub");
+    let expected = invoke(&["p", STORE, "sub/datos.bin"]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(fs::read(sub.join("datos.bin")).unwrap(), expected.stdout);
+    assert_eq!(fs::read_dir(sub).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 2);
+}
+
+#[test]
 fn corrupt_payload_never_replaces_original() {
     let out = Temp::new();
     let path = out.0.join("bad.rar");
@@ -371,4 +389,145 @@ fn solid_groups_replay_only_archived_data_for_filtered_files() {
             fs::read(parallel.0.join(name)).unwrap()
         );
     }
+}
+
+#[test]
+fn delete_archive_requires_successful_extraction() {
+    let out = Temp::new();
+    let archive = out.0.join("input.rar");
+    fs::copy(STORE, &archive).unwrap();
+    let archive_path = archive.to_str().unwrap();
+    assert_eq!(
+        out.run(&["x", "-da", "-limd1", archive_path]).status.code(),
+        Some(15)
+    );
+    assert!(archive.is_file());
+    assert!(invoke(&["t", "-da", archive_path]).status.code() == Some(1));
+    assert!(out.run(&["x", "-da", archive_path]).status.success());
+    assert!(!archive.exists());
+    assert!(out.0.join("sub/datos.bin").is_file());
+}
+
+#[test]
+fn technical_lists_include_recovery_records() {
+    for archive in [
+        "testdata/testfile.rar3.rr.rar",
+        "testdata/testfile.rar5.rr.rar",
+    ] {
+        let ordinary = invoke(&["lb", archive]);
+        let technical = invoke(&["lt", archive]);
+        assert!(
+            ordinary.status.success() && technical.status.success(),
+            "{archive}"
+        );
+        assert_eq!(
+            String::from_utf8(ordinary.stdout).unwrap().trim(),
+            "testfile.txt"
+        );
+        assert!(String::from_utf8(technical.stdout)
+            .unwrap()
+            .contains("Name: RR\nType: SERVICE"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_links_are_opt_in_and_must_stay_within_the_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = Temp::new();
+    let archive = "testdata/rar5_metadata.rar";
+    assert!(out.run(&["x", "-ol", archive]).status.success());
+    let file = out.0.join("plain.txt");
+    let link = out.0.join("nested/link");
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("../plain.txt"));
+    assert_eq!(fs::read(file.clone()).unwrap(), fs::read(link).unwrap());
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    let escaped = out.run(&["x", "-ol", "testdata/rar5_link_outside.rar"]);
+    assert_eq!(escaped.status.code(), Some(4));
+    assert!(!out.0.join("outside-link").is_symlink());
+    let without_link = Temp::new();
+    assert!(without_link
+        .run(&["x", "-ol-", "-ai", archive])
+        .status
+        .success());
+    assert!(!without_link.0.join("nested/link").is_symlink());
+}
+
+#[test]
+fn extracts_rar5_entries_with_unknown_size() {
+    let compressed = b"registro de prueba\n".repeat(5000);
+    for (archive, name, expected) in [
+        (
+            "testdata/rar5_unknown_stored_False.rar",
+            "b.txt",
+            b"hola".as_slice(),
+        ),
+        (
+            "testdata/rar5_unknown_stored_True.rar",
+            "b.txt",
+            b"hola".as_slice(),
+        ),
+        (
+            "testdata/rar5_unknown_compressed.rar",
+            "a.txt",
+            compressed.as_slice(),
+        ),
+    ] {
+        assert!(invoke(&["t", archive]).status.success(), "{archive}");
+        let print = invoke(&["p", archive]);
+        assert!(print.status.success(), "{archive}");
+        assert_eq!(print.stdout, expected, "{archive}");
+        for command in ["x", "e"] {
+            let out = Temp::new();
+            let result = out.run(&[command, archive]);
+            assert!(result.status.success(), "{archive}: {result:?}");
+            assert_eq!(fs::read(out.0.join(name)).unwrap(), expected, "{archive}");
+        }
+        let out = Temp::new();
+        let result = out.run(&["x", "-limd1", archive]);
+        assert_eq!(result.status.code(), Some(15), "{archive}: {result:?}");
+        assert!(!out.0.join(name).exists());
+    }
+}
+
+#[test]
+fn delete_archive_keeps_input_when_every_file_is_skipped() {
+    let out = Temp::new();
+    let archive = out.0.join("input.rar");
+    fs::copy(STORE, &archive).unwrap();
+    let path = archive.to_str().unwrap();
+    assert!(out.run(&["x", path]).status.success());
+    let skipped = out.run(&["x", "-o-", "-da", path]);
+    assert_eq!(skipped.status.code(), Some(10), "{skipped:?}");
+    assert_eq!(fs::read(archive).unwrap(), fs::read(STORE).unwrap());
+}
+
+#[test]
+fn skips_rar5_header_link_without_losing_the_solid_dictionary() {
+    let out = Temp::new();
+    let result = out.run(&["x", "-ol-", "testdata/rar5_solid_with_link.rar"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!out.0.join("solid-link").exists());
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(
+            fs::read(out.0.join(name)).unwrap(),
+            b"registro de prueba\n".repeat(5000)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn extracts_internal_symlink_chains() {
+    let out = Temp::new();
+    let result = out.run(&["x", "-ol", "testdata/rar5_link_chain.rar"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read_link(out.0.join("link-b")).unwrap(),
+        PathBuf::from("link-a")
+    );
+    assert_eq!(fs::read(out.0.join("link-b")).unwrap(), b"contenido\n");
 }

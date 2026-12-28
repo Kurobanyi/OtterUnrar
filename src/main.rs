@@ -44,6 +44,8 @@ use unpack30::Unpacker30;
 use unpack50::Unpacker50;
 use volumes::Entry;
 
+const DEFAULT_WINDOW_BUDGET: u64 = 1 << 30;
+const MAX_RAR_WINDOW: u64 = 64 << 30;
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 
 fn safe_join(base: &Path, entry_name: &str) -> Option<PathBuf> {
@@ -100,7 +102,11 @@ fn copy_stored(
 // El presupuesto por trabajador se calcula antes de repartir las entradas.
 fn plan_windows(entries: &mut [Entry<StreamEntry>], limit: Option<u64>) {
     let solid = entries.iter().any(|e| e.is_solid);
-    let budget = limit.unwrap_or(1 << 30).clamp(1, 1 << 30) as usize;
+    let budget = usize::try_from(limit.unwrap_or(DEFAULT_WINDOW_BUDGET).min(MAX_RAR_WINDOW))
+        .unwrap_or(isize::MAX as usize);
+    // El anillo usa una potencia de dos. Reservar una ventana que realmente
+    // quepa en el presupuesto aunque -limm no sea una potencia de dos.
+    let budget = 1usize << budget.ilog2();
     for e in entries {
         if e.method == 0 {
             continue;
@@ -114,6 +120,7 @@ fn plan_windows(entries: &mut [Entry<StreamEntry>], limit: Option<u64>) {
             && e.packed_size <= 4 << 20
             && e.unpacked_size >= e.packed_size * 64;
         e.header.probe = probe;
+        e.header.window_budget = budget.max(0x20000);
         e.header.window_size = if probe {
             size.min(budget).max(0x20000)
         } else {
@@ -175,8 +182,9 @@ fn process_rar5_entry(
         let aes = Aes256::new(&key);
         reader.cbc(crypt.iv, move |iv, data| aes.decrypt_cbc(iv, data));
     }
+    let size = entry.output_size();
     if entry.method == 0 {
-        copy_stored(&mut reader, stream_buf, entry.unpacked_size, &mut sink)?;
+        copy_stored(&mut reader, stream_buf, size.unwrap_or(u64::MAX), &mut sink)?;
     } else {
         // Conservar exactamente los mismos bytes para ambos recorridos,
         // incluso si el origen está cifrado o repartido en varios volúmenes.
@@ -192,15 +200,12 @@ fn process_rar5_entry(
             reader.read_exact(bytes).map_err(|e| e.to_string())?;
             let measured = Unpacker50::measure_window(
                 &mut bit_input::BitInput::new(bytes),
-                entry.unpacked_size,
+                size.unwrap_or(u64::MAX),
                 entry.extra_dist,
             )
             .unwrap_or(entry.dict_size);
             limits::check_time()?;
             let needed = measured.checked_next_power_of_two().unwrap_or(usize::MAX);
-            if needed > entry.window_size && entry.window_size < 1 << 30 {
-                return Err(limits::exceeded("Diccionario superior al límite -limm").into());
-            }
             (needed, bit_input::BitInput::new(bytes))
         } else {
             (
@@ -208,16 +213,21 @@ fn process_rar5_entry(
                 bit_input::BitInput::packed(&mut reader, entry.packed_size, stream_buf)?,
             )
         };
-        if window > 1 << 30 {
-            return Err("La ventana necesaria supera 1 GiB".into());
+        if window > entry.window_budget {
+            return Err(
+                limits::exceeded("El diccionario necesario supera el límite de memoria").into(),
+            );
         }
         if !entry.is_solid && unpacker.as_ref().is_some_and(|u| u.win_size < window) {
             *unpacker = None;
         }
-        let decoder = unpacker.get_or_insert_with(|| Unpacker50::new(window));
+        if unpacker.is_none() {
+            *unpacker = Some(Unpacker50::try_new(window).map_err(|err| err.to_string())?);
+        }
+        let decoder = unpacker.as_mut().unwrap();
         let result = decoder.unpack_entry(
             &mut input,
-            entry.unpacked_size,
+            size.unwrap_or(u64::MAX),
             entry.is_solid,
             entry.extra_dist,
             &mut sink,
@@ -423,10 +433,11 @@ fn print_usage() {
     eprintln!("  lb lista nombres, v lista detalles, -- termina las opciones");
     eprintln!("  -mt1 a -mt64 para t/x/e, -o- omitir existentes, -o+ sobrescribir, -ep sin rutas, -ad subdirectorio");
     eprintln!("  -n<patrón> incluir, -x<patrón> excluir, -idq ocultar confirmaciones");
-    eprintln!("  lb/vb nombres, lt/vt detalles, la/va listado de entradas");
+    eprintln!("  lb/vb nombres, lt/vt detalles, la/va incluye cabeceras de servicio");
     eprintln!("  -op<destino> -or -cl -cu -ad1 -ad2 -ap<ruta> -ep4<ruta> -u -f -tsm");
     eprintln!("  -sl<tamaño> -sm<tamaño> -ta<fecha> -tb<fecha> -tn<edad> -to<edad>");
     eprintln!("  @lista -n@lista -x@lista -@ -@+ -ierr -inul -ver[n]");
+    eprintln!("  -da eliminar volúmenes tras extraer, -ol enlaces relativos, -ow propietario, -ai ignorar permisos");
     eprintln!("  -ag[+][formato] nombre por fecha UTC y número de archivo");
     eprintln!("  -si[nombre] leer RAR de stdin usando almacenamiento temporal");
     eprintln!("  -limm<tamaño> limitar diccionarios, -limt<segundos> limitar duración");
@@ -593,6 +604,13 @@ fn main() {
     std::process::exit(limits::exit_code(run(cmd, parsed)));
 }
 
+fn delete_volumes(paths: &[std::sync::Arc<Path>]) -> io::Result<()> {
+    for path in paths.iter().rev() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 fn run(cmd: &str, parsed: cli::Command) -> i32 {
     let cli::Command {
         options: mut opts,
@@ -630,6 +648,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
         .as_ref()
         .map_or_else(|| Path::new(&archive), |s| s.0.as_path());
     let pwd_ref = password.as_deref();
+    let list_service = matches!(cmd, "la" | "va" | "lt" | "vt");
     let mut file = match File::open(archive_path) {
         Ok(f) => f,
         Err(e) => {
@@ -653,7 +672,10 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
     };
 
     if fmt == 4 {
-        let mut archive = match volumes::read_old(archive_path, file, pwd_ref) {
+        let volumes::Archive {
+            entries: mut archive,
+            paths,
+        } = match volumes::read_old(archive_path, file, pwd_ref, list_service) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("Error analizando '{archive}': {e}");
@@ -675,7 +697,8 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                     |_| true,
                     |e, (u15, u20, u30), buf| {
                         if e.is_dir
-                            || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
+                            || (!dependent
+                                && !opts.selected(&e.name, Some(e.unpacked_size), e.mtime))
                         {
                             return Ok((0, 0));
                         }
@@ -684,7 +707,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 );
                 let mut failed = 0usize;
                 for (e, result) in archive.iter().zip(results) {
-                    if !dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime) {
+                    if !dependent && !opts.selected(&e.name, Some(e.unpacked_size), e.mtime) {
                         continue;
                     }
                     if e.is_dir {
@@ -693,7 +716,9 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                     match result {
                         Ok((written, actual_crc)) => {
                             if actual_crc == e.crc32 && written == e.unpacked_size {
-                                if !opts.quiet && opts.selected(&e.name, e.unpacked_size, e.mtime) {
+                                if !opts.quiet
+                                    && opts.selected(&e.name, Some(e.unpacked_size), e.mtime)
+                                {
                                     println!("OK      {}", e.name);
                                 }
                             } else {
@@ -720,7 +745,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                     return 2;
                 }
                 let items: Vec<_> = archive.iter().map(|e| e.info().item).collect();
-                if let Err(e) = extract::extract(
+                let published = match extract::extract(
                     &items,
                     &dest,
                     &opts,
@@ -735,8 +760,20 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                         Ok(())
                     },
                 ) {
-                    eprintln!("ERROR   {e}");
-                    return 4;
+                    Ok(published) => published,
+                    Err(err) => {
+                        eprintln!("ERROR   {err}");
+                        return 4;
+                    }
+                };
+                if opts.delete_archive && !published {
+                    return 10;
+                }
+                if opts.delete_archive {
+                    if let Err(err) = delete_volumes(&paths) {
+                        eprintln!("No se pudo eliminar el volumen: {err}");
+                        return 2;
+                    }
                 }
                 if !opts.quiet {
                     println!("All OK");
@@ -755,7 +792,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                     }
                     let selected = opts
                         .output_name(&e.name, e.versioned)
-                        .is_some_and(|name| opts.selected(name, e.unpacked_size, e.mtime));
+                        .is_some_and(|name| opts.selected(name, Some(e.unpacked_size), e.mtime));
                     if !dependent && !selected {
                         continue;
                     }
@@ -799,7 +836,10 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
         return 0;
     }
 
-    let mut archive = match volumes::read_rar5(archive_path, file, pwd_ref) {
+    let volumes::Archive {
+        entries: mut archive,
+        paths,
+    } = match volumes::read_rar5(archive_path, file, pwd_ref, list_service) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error analizando '{archive}': {e}");
@@ -817,8 +857,15 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
         .map(|e| e.window_size)
         .max()
         .unwrap_or(1);
-    // Limitar los diccionarios simultáneos a 1 GiB.
-    threads = threads.min(((1usize << 30) / max_window).max(1));
+    // -limm ya calcula el presupuesto por trabajador, incluido el
+    // diccionario auxiliar para referencias en archivos sólidos.
+    if opts.memory_limit.is_none() {
+        let replay = matches!(cmd, "x" | "e")
+            && archive.iter().any(|e| e.is_solid)
+            && archive.iter().any(|e| e.copy_of.is_some());
+        let per_worker = max_window.saturating_mul(if replay { 2 } else { 1 });
+        threads = threads.min((DEFAULT_WINDOW_BUDGET as usize / per_worker).max(1));
+    }
     match cmd {
         "t" => {
             // Las referencias se comprueban en orden después de verificar
@@ -831,8 +878,9 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 |e| !solid || e.starts_group(),
                 |e, decoder, buf| {
                     if e.is_dir
+                        || e.is_link
                         || e.copy_of.is_some()
-                        || (!dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime))
+                        || (!dependent && !opts.selected(&e.name, e.output_size(), e.mtime))
                     {
                         return Ok((0, 0, None));
                     }
@@ -842,10 +890,10 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
             let mut failed = 0usize;
             let mut verified = std::collections::HashMap::new();
             for (e, result) in archive.iter().zip(results) {
-                if !dependent && !opts.selected(&e.name, e.unpacked_size, e.mtime) {
+                if !dependent && !opts.selected(&e.name, e.output_size(), e.mtime) {
                     continue;
                 }
-                if e.is_dir {
+                if e.is_dir || e.is_link {
                     continue;
                 }
                 if let Some(name) = &e.copy_of {
@@ -867,7 +915,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                         let size_ok = e.unknown_unp_size || written == e.unpacked_size;
                         if crc_ok && blake_ok && size_ok {
                             verified.insert(e.name.clone(), written);
-                            if !opts.quiet && opts.selected(&e.name, e.unpacked_size, e.mtime) {
+                            if !opts.quiet && opts.selected(&e.name, e.output_size(), e.mtime) {
                                 println!("OK      {}", e.name);
                             }
                         } else {
@@ -898,7 +946,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
             }
             let solid = archive.iter().any(|e| e.is_solid);
             let items: Vec<_> = archive.iter().map(|e| e.info().item).collect();
-            if let Err(e) = extract::extract(
+            let published = match extract::extract(
                 &items,
                 &dest,
                 &opts,
@@ -906,6 +954,9 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 solid,
                 |i, unpacker, buf, sink| {
                     let e = &archive[i];
+                    if e.is_link {
+                        return Ok(());
+                    }
                     let mut replay = None;
                     let (source, decoder) = if let Some(name) = &e.copy_of {
                         let state = if solid { &mut replay } else { &mut *unpacker };
@@ -928,8 +979,20 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                     Ok(())
                 },
             ) {
-                eprintln!("ERROR   {e}");
-                return 4;
+                Ok(published) => published,
+                Err(err) => {
+                    eprintln!("ERROR   {err}");
+                    return 4;
+                }
+            };
+            if opts.delete_archive && !published {
+                return 10;
+            }
+            if opts.delete_archive {
+                if let Err(err) = delete_volumes(&paths) {
+                    eprintln!("No se pudo eliminar el volumen: {err}");
+                    return 2;
+                }
             }
             if !opts.quiet {
                 println!("All OK");
@@ -941,7 +1004,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
             let mut unpacker = None;
             let dependent = archive.iter().any(|e| e.is_solid);
             for e in &archive {
-                if e.is_dir {
+                if e.is_dir || e.is_link {
                     continue;
                 }
                 if e.copy_of.is_some() {
@@ -949,7 +1012,7 @@ fn run(cmd: &str, parsed: cli::Command) -> i32 {
                 }
                 let selected = opts
                     .output_name(&e.name, e.versioned)
-                    .is_some_and(|name| opts.selected(name, e.unpacked_size, e.mtime));
+                    .is_some_and(|name| opts.selected(name, e.output_size(), e.mtime));
                 if !dependent && !selected {
                     continue;
                 }

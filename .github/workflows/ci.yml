@@ -1,0 +1,49 @@
+name: Pruebas y binarios
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check --locked
+      - run: cargo test --locked
+      - run: cargo test --locked --no-default-features
+      - run: cargo build --release --locked
+      - name: Medir CRC, BLAKE2sp y AES
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          ./target/release/unrar-rs bench 32 | tee benchmark.txt
+          ./target/release/unrar-rs t -mt2 testdata/store_small.rar
+          cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Empaquetar binario y licencia
+        shell: bash
+        run: |
+          mkdir dist
+          cp LICENSE dist/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/unrar-rs.exe dist/
+          else
+            cp target/release/unrar-rs dist/
+          fi
+          if [[ -f benchmark.txt ]]; then cp benchmark.txt dist/; fi
+          tar -czf unrar-rs-$RUNNER_OS-$RUNNER_ARCH.tar.gz -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unrar-rs-${{ runner.os }}-${{ runner.arch }}
+          path: unrar-rs-*.tar.gz
+          if-no-files-found: error

@@ -114,8 +114,9 @@ pub fn date(value: &str) -> Result<u64, String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(default)
     };
+    let year: u32 = v[..4].parse().map_err(|_| String::from("Fecha inválida"))?;
     timestamp(
-        v[..4].parse().unwrap(),
+        year,
         pair(4, 1),
         pair(6, 1),
         pair(8, 0),
@@ -160,14 +161,19 @@ pub fn relative(value: &str) -> Result<u64, String> {
 fn archive_stamp(mask: &str, now: u64, sequence: u64) -> Result<(String, bool), String> {
     let days = now / 86400;
     let mut year = 1970;
-    while year < 9999 && timestamp(year + 1, 1, 1, 0, 0, 0).unwrap() <= now {
+    while year < 9999 && timestamp(year + 1, 1, 1, 0, 0, 0).is_some_and(|t| t <= now) {
         year += 1;
     }
-    if now > timestamp(9999, 12, 31, 23, 59, 59).unwrap() {
+    let max_ts =
+        timestamp(9999, 12, 31, 23, 59, 59).ok_or_else(|| String::from("Fecha fuera de rango"))?;
+    if now > max_ts {
         return Err("Fecha fuera de rango".into());
     }
-    let first = |y, m| timestamp(y, m, 1, 0, 0, 0).unwrap() / 86400;
-    let month = (1..=12).rev().find(|&m| first(year, m) <= days).unwrap();
+    let first = |y, m| timestamp(y, m, 1, 0, 0, 0).unwrap_or(0) / 86400;
+    let month = (1..=12)
+        .rev()
+        .find(|&m| first(year, m) <= days)
+        .ok_or_else(|| String::from("Fecha fuera de rango"))?;
     let day = days - first(year, month) + 1;
     let weekday = (days + 3) % 7;
     let ordinal = days - first(year, 1);

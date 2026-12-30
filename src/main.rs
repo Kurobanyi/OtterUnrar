@@ -221,10 +221,10 @@ fn process_rar5_entry(
         if !entry.is_solid && unpacker.as_ref().is_some_and(|u| u.win_size < window) {
             *unpacker = None;
         }
-        if unpacker.is_none() {
-            *unpacker = Some(Unpacker50::try_new(window).map_err(|err| err.to_string())?);
-        }
-        let decoder = unpacker.as_mut().unwrap();
+        let decoder = match unpacker.as_mut() {
+            Some(u) => u,
+            None => unpacker.insert(Unpacker50::try_new(window).map_err(|err| err.to_string())?),
+        };
         let result = decoder.unpack_entry(
             &mut input,
             size.unwrap_or(u64::MAX),
@@ -499,12 +499,12 @@ fn run_bench(mb: usize) {
 
 // Los resultados se publican en orden de archivo. Cada hilo mantiene su
 // propio diccionario y búfer. Los grupos sólidos se asignan a un solo hilo.
-fn run_entries<T: Sync, S: Default, R: Send>(
+fn run_entries<T: Sync, S: Default, V: Send>(
     entries: &[T],
     threads: usize,
     starts_group: impl Fn(&T) -> bool,
-    verify: impl Fn(&T, &mut S, &mut [u8]) -> R + Sync,
-) -> Vec<R> {
+    verify: impl Fn(&T, &mut S, &mut [u8]) -> Result<V, String> + Sync,
+) -> Vec<Result<V, String>> {
     // Cada intervalo empieza con un reinicio de diccionario. Las entradas
     // almacenadas y los directorios no rompen una cadena sólida.
     let mut groups = Vec::new();
@@ -545,14 +545,22 @@ fn run_entries<T: Sync, S: Default, R: Send>(
         let handles: Vec<_> = (1..workers)
             .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
             .collect();
-        let mut results: Vec<_> = (0..entries.len()).map(|_| None).collect();
+        let mut results: Vec<Option<Result<V, String>>> =
+            (0..entries.len()).map(|_| None).collect();
         for (i, value) in run()
             .into_iter()
-            .chain(handles.into_iter().flat_map(|h| h.join().unwrap()))
+            .chain(handles.into_iter().filter_map(|h| h.join().ok()).flatten())
         {
-            results[i] = Some(value);
+            if let Some(slot) = results.get_mut(i) {
+                *slot = Some(value);
+            }
         }
-        results.into_iter().map(Option::unwrap).collect()
+        results
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| Err("Fallo en hilo trabajador de verificación".into()))
+            })
+            .collect()
     })
 }
 

@@ -299,22 +299,29 @@ pub fn blake2sp_parallel(data: &[u8]) -> [u8; BLAKE2S_OUTBYTES] {
 
     // Cada hilo conserva dos hojas privadas para evitar compartir líneas de caché.
     // El último bloque se reserva para aplicar las marcas de finalización.
+    let compute_pair = |group: usize| {
+        let mut pair: [_; 2] =
+            std::array::from_fn(|j| Blake2sState::new_param((group * 2 + j) as u32, 0));
+        for stripe in full[..full_len - STRIDE].chunks_exact(STRIDE) {
+            for (j, leaf) in pair.iter_mut().enumerate() {
+                let start = (group * 2 + j) * BLAKE2S_BLOCKBYTES;
+                leaf.increment_counter(BLAKE2S_BLOCKBYTES as u32);
+                leaf.compress(&stripe[start..start + BLAKE2S_BLOCKBYTES]);
+            }
+        }
+        pair
+    };
     let leaves = std::thread::scope(|scope| {
         let workers: [_; 4] = std::array::from_fn(|group| {
-            scope.spawn(move || {
-                let mut pair: [_; 2] =
-                    std::array::from_fn(|j| Blake2sState::new_param((group * 2 + j) as u32, 0));
-                for stripe in full[..full_len - STRIDE].chunks_exact(STRIDE) {
-                    for (j, leaf) in pair.iter_mut().enumerate() {
-                        let start = (group * 2 + j) * BLAKE2S_BLOCKBYTES;
-                        leaf.increment_counter(BLAKE2S_BLOCKBYTES as u32);
-                        leaf.compress(&stripe[start..start + BLAKE2S_BLOCKBYTES]);
-                    }
-                }
-                pair
-            })
+            (
+                group,
+                std::thread::Builder::new().spawn_scoped(scope, move || compute_pair(group)),
+            )
         });
-        workers.map(|h| h.join().unwrap())
+        workers.map(|(group, res)| match res {
+            Ok(h) => h.join().unwrap_or_else(|_| compute_pair(group)),
+            Err(_) => compute_pair(group),
+        })
     });
 
     let mut root = Blake2sState::new_param(0, 1);

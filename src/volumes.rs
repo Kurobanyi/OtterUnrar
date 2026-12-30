@@ -103,7 +103,9 @@ impl PackedReader<'_> {
 
     pub fn cbc(&mut self, mut iv: [u8; 16], decrypt: impl Fn(&[u8; 16], &mut [u8]) + 'static) {
         self.decrypt(16, move |chunk| {
-            let next = chunk[chunk.len() - 16..].try_into().unwrap();
+            let Some(&next) = chunk.last_chunk::<16>() else {
+                return;
+            };
             decrypt(&iv, chunk);
             iv = next;
         });
@@ -118,19 +120,24 @@ impl Read for PackedReader<'_> {
             let Some(part) = self.parts.first() else {
                 break;
             };
-            if self.current.is_none() {
-                let mut file = File::open(&part.path)?;
-                file.seek(SeekFrom::Start(part.offset))?;
-                self.current = Some((file, part.size, PackedHash::new(part)));
-            }
-            let (file, left, hash) = self.current.as_mut().unwrap();
+            let (file, left, hash) = match self.current.as_mut() {
+                Some(cur) => cur,
+                None => {
+                    let mut file = File::open(&part.path)?;
+                    file.seek(SeekFrom::Start(part.offset))?;
+                    self.current
+                        .insert((file, part.size, PackedHash::new(part)))
+                }
+            };
             let count = (*left).min((buf.len() - used) as u64) as usize;
             file.read_exact(&mut buf[used..used + count])?;
             hash.update(&buf[used..used + count]);
             used += count;
             *left -= count as u64;
             if *left == 0 {
-                self.current.take().unwrap().2.finish(part)?;
+                if let Some((_, _, hash)) = self.current.take() {
+                    hash.finish(part)?;
+                }
                 self.parts = &self.parts[1..];
             }
         }

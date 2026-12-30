@@ -466,7 +466,11 @@ impl Unpacker30 {
             }
         }
         self.unp_ptr = crate::unpack50::copy_wrapped(
-            &mut self.window, self.unp_ptr, src_ptr, distance, length,
+            &mut self.window,
+            self.unp_ptr,
+            src_ptr,
+            distance,
+            length,
         );
     }
 
@@ -620,7 +624,10 @@ impl Unpacker30 {
                 continue;
             }
 
-            let length = filter.unwrap().block_length;
+            let Some(head_filter) = filter else {
+                break;
+            };
+            let length = head_filter.block_length;
             if length > available {
                 break;
             }
@@ -635,7 +642,9 @@ impl Unpacker30 {
                 .front()
                 .is_some_and(|f| f.block_start == self.raw_position)
             {
-                let filter = self.filters.pop_front().unwrap();
+                let Some(filter) = self.filters.pop_front() else {
+                    break;
+                };
                 if filter.block_length != self.filter_src.len() {
                     return Err("Longitud de filtro encadenado incorrecta");
                 }

@@ -26,10 +26,9 @@ mod accelerated {
 
                 pub fn decrypt_cbc(&self, iv: &[u8; 16], data: &mut [u8]) {
                     // El formato RAR guarda el tamaño real por separado.
+                    let aligned = data.len() & !15;
                     let cipher = cbc::Decryptor::inner_iv_init(self.0.clone(), iv.into());
-                    cipher
-                        .decrypt_padded_mut::<NoPadding>(data)
-                        .expect("bloques AES completos");
+                    let _ = cipher.decrypt_padded_mut::<NoPadding>(&mut data[..aligned]);
                 }
             }
         };

@@ -2,11 +2,11 @@
   <img src="assets/logo.png" alt="Logo de OtterUnrar" width="260">
 </p>
 
-# OtterUnrar v1.1.0
+# OtterUnrar v1.1.1
 
 Port en Rust del descompresor **UnRAR 7.2.4**. El código del proyecto usa Rust seguro. Por defecto, la opción `accelerated` usa RustCrypto (`aes`, `cbc`, `sha2`) junto con `crc32fast` y `blake2s_simd`. En Linux y macOS ARM64, la configuración de Cargo activa la detección en tiempo de ejecución de las instrucciones AES de ARMv8. Para compilar las implementaciones portables, usa `cargo build --release --no-default-features`. En Windows, ambas configuraciones usan `winsafe` para guardar archivos sin sobrescribir destinos existentes.
 
-> **Documentación:** [Changelog](CHANGELOG.md) · [Notas de v1.1.0](releases/v1.1.0.md) · [Avisos de terceros y atribución `rars-crypto` (Apache-2.0)](THIRD-PARTY-NOTICES.txt)
+> **Documentación:** [Changelog](CHANGELOG.md) · [Notas de v1.1.1](releases/v1.1.1.md) · [Avisos de terceros y atribución `rars-crypto` (Apache-2.0)](THIRD-PARTY-NOTICES.txt)
 
 > **Aviso de licencia (UnRAR `license.txt`, párrafo 2):**
 > UnRAR source code may be used in any software to handle RAR archives without limitations free of charge, but cannot be used to develop RAR (WinRAR) compatible archiver and to re-create RAR compression algorithm, which is proprietary.

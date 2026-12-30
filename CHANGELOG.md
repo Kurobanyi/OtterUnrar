@@ -6,6 +6,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y l
 
 ## [Sin publicar]
 
+## [1.1.1] - 2026-12-30
+
 ### Corregido
 - **Eliminación de `unwrap`/`expect` en rutas de ejecución y paralelismo (`src/main.rs`, `src/blake2s.rs`, `src/aes.rs`, `src/cli.rs`, `src/unpack30.rs`, `src/volumes.rs`):** sustituidos `scope.spawn` y `join().unwrap()` en `blake2sp_parallel` y `run_entries` por `Builder::spawn_scoped` falible con respaldo en línea o propagación limpia de `Err`, y reemplazados los `unwrap`/`expect` de estado en `PackedReader`, `Unpacker30`, `Unpacker50`, descifrado AES-CBC y parser de fechas CLI por manejo seguro de `Option`/`Result`.
 

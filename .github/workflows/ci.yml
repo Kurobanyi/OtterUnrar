@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -46,6 +46,21 @@ jobs:
         with:
           name: OtterUnrar-${{ runner.os }}-${{ runner.arch }}
           path: OtterUnrar-*.tar.gz
+          if-no-files-found: error
+      - name: Compilar y empaquetar macOS ARM64 (cruzado desde Intel)
+        if: matrix.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          mkdir dist-arm64
+          cp LICENSE THIRD-PARTY-NOTICES.txt target/aarch64-apple-darwin/release/OtterUnrar dist-arm64/
+          tar -czf OtterUnrar-macOS-ARM64.tar.gz -C dist-arm64 .
+      - uses: actions/upload-artifact@v7
+        if: matrix.os == 'macos-15-intel'
+        with:
+          name: OtterUnrar-macOS-ARM64
+          path: OtterUnrar-macOS-ARM64.tar.gz
           if-no-files-found: error
 
   release:

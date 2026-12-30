@@ -1,6 +1,6 @@
 [package]
 name = "OtterUnrar"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Port progresivo a Rust puro del descompresor UnRAR 7.2.4 (solo lectura/descompresión, sin compresión RAR)."
 license-file = "LICENSE"
